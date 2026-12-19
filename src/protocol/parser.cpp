@@ -80,7 +80,7 @@ ParseResult ProtocolParser::parse(const uint8_t *pkt, size_t len,
       return ParseResult::MALFORMED;
     auto *udp = reinterpret_cast<const UdpHeader *>(pkt + meta.l4_offset);
     size_t udp_len = udp->get_length();
-    if (udp_len < sizeof(UdpHeader) || meta.l4_offset + udp_len > end)
+    if (udp_len < sizeof(UdpHeader) || meta.l4_offset + udp_len != end)
       return ParseResult::MALFORMED;
     meta.src_port = udp->src_port;
     meta.dst_port = udp->dst_port;
@@ -117,7 +117,8 @@ bool ProtocolParser::parse_icmp_error(const uint8_t *pkt,
   if (inner_l4 + 8 > meta.total_len) // RFC 792：至少带 8 字节 L4 头
     return false;
 
-  auto *ports = reinterpret_cast<const uint16_t *>(pkt + inner_l4);
+  uint16_t ports[2];
+  std::memcpy(ports, pkt + inner_l4, sizeof(ports));
   info.inner_l3_offset = static_cast<uint16_t>(inner_l3);
   info.inner_l4_offset = static_cast<uint16_t>(inner_l4);
   info.inner = FiveTuple(ip->src_ip, ip->dst_ip, ports[0], ports[1],

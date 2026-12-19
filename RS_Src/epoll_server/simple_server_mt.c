@@ -10,11 +10,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "../http_bench.h"
+#ifndef PORT
 #define PORT 80
+#endif
 #define MAX_EVENTS 1024
 #define NUM_THREADS 4 // 根据 CPU 核心数调整
 
-static volatile unsigned long long total_requests = 0;
+static _Atomic unsigned long long total_requests = 0;
 
 void *stats_thread(void *arg) {
   (void)arg;
@@ -29,16 +32,39 @@ void *stats_thread(void *arg) {
   return NULL;
 }
 
-const char *response = "HTTP/1.1 200 OK\r\n"
-                       "Content-Length: 2\r\n"
-                       "Connection: keep-alive\r\n"
-                       "\r\n"
-                       "OK";
-const int response_len = 64; // 正确长度
-
 void set_nonblock(int fd) {
   int flags = fcntl(fd, F_GETFL, 0);
   fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+struct client {
+  int fd;
+  struct http_stream stream;
+};
+
+static int process_client(struct client *c) {
+  struct http_stream *s = &c->stream;
+  if (!s->pending) {
+    char buf[4096];
+    ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+      return 0;
+    if (n <= 0 || consume_headers(s, buf, n) < 0)
+      return -1;
+  }
+  while (s->pending) {
+    ssize_t n = send(c->fd, response + s->sent, response_len - s->sent,
+                     MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == EAGAIN)
+      return 0;
+    if (n <= 0)
+      return -1;
+    if (advance_response(s, n))
+      ++total_requests;
+  }
+  return 0;
 }
 
 void *worker_thread(void *arg) {
@@ -67,7 +93,7 @@ void *worker_thread(void *arg) {
   int epoll_fd = epoll_create1(0);
   struct epoll_event ev, events[MAX_EVENTS];
   ev.events = EPOLLIN;
-  ev.data.fd = server_fd;
+  ev.data.ptr = NULL;
   epoll_ctl(epoll_fd, EPOLL_CTL_ADD, server_fd, &ev);
 
   printf("Worker %d started on port %d\n", thread_id, PORT);
@@ -75,54 +101,32 @@ void *worker_thread(void *arg) {
   while (1) {
     int n = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
     for (int i = 0; i < n; i++) {
-      int fd = events[i].data.fd;
-
-      if (fd == server_fd) {
-        // Accept all pending connections
-        while (1) {
-          int client_fd = accept(server_fd, NULL, NULL);
-          if (client_fd < 0)
+      struct client *c = events[i].data.ptr;
+      if (!c) {
+        for (;;) {
+          int fd = accept4(server_fd, NULL, NULL, SOCK_NONBLOCK);
+          if (fd < 0)
             break;
-          set_nonblock(client_fd);
-          // LT 模式：安全可靠，不需要 drain 循环
-          ev.events = EPOLLIN;
-          ev.data.fd = client_fd;
-          epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
+          c = calloc(1, sizeof(*c));
+          if (c) {
+            c->fd = fd;
+            ev.events = EPOLLIN;
+            ev.data.ptr = c;
+            if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0)
+              continue;
+            free(c);
+          }
+          close(fd);
         }
       } else {
-        // 使用 LT 模式，recv 一次即可，未读完的数据下次 epoll 会再通知
-        char buffer[4096];
-        int len = recv(fd, buffer, sizeof(buffer), 0);
-        if (len > 0) {
-          // wrk 使用 keep-alive 管线化，一次 recv 可能读到多个 HTTP 请求
-          // 必须数清楚有几个请求（按 \r\n\r\n 结尾计数），发对应数量的响应
-          // 否则请求/响应管线错位 → 连接永久卡死
-          int num_requests = 0;
-          for (int j = 0; j <= len - 4; j++) {
-            if (buffer[j] == '\r' && buffer[j + 1] == '\n' &&
-                buffer[j + 2] == '\r' && buffer[j + 3] == '\n') {
-              num_requests++;
-            }
-          }
-          if (num_requests == 0)
-            num_requests = 1;
-
-          for (int r = 0; r < num_requests; r++) {
-            int sent = send(fd, response, response_len, MSG_NOSIGNAL);
-            if (sent <= 0) {
-              // send buffer 满或连接断开，关闭连接避免僵死
-              close(fd);
-              goto next_event;
-            }
-          }
-          __sync_fetch_and_add(&total_requests, num_requests);
-        } else if (len == 0) {
-          close(fd);
-        } else if (errno != EAGAIN) {
-          close(fd);
+        ev.data.ptr = c;
+        int rc = process_client(c);
+        ev.events = c->stream.pending ? EPOLLOUT : EPOLLIN;
+        if (rc < 0 || epoll_ctl(epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) < 0) {
+          close(c->fd);
+          free(c);
         }
       }
-      next_event:;
     }
   }
   return NULL;

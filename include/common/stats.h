@@ -14,6 +14,7 @@
 #ifndef L4LB_COMMON_STATS_H
 #define L4LB_COMMON_STATS_H
 
+#include "common/config.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -50,7 +51,7 @@ enum Stat : uint32_t {
   // 丢弃原因
   ST_DROP_MALFORMED,
   ST_DROP_FRAGMENT,
-  ST_DROP_CKSUM,      ///< 网卡报告校验和错误
+  ST_DROP_CKSUM,      ///< 硬件或软件校验失败
   ST_DROP_NOT_LOCAL,  ///< 目的地址不是本机
   ST_DROP_NO_SERVICE, ///< VIP 上没有这个端口/协议
   ST_DROP_NO_SESSION, ///< 非 SYN 且无会话 / 回程无会话
@@ -78,6 +79,18 @@ enum Stat : uint32_t {
   ST_TOA_NO_ROOM,
   ST_TS_STRIPPED,
   ST_HC_RESP,         ///< 收到健康检查回包
+  ST_EVENT_ARP_REQUEST_LOST,
+  ST_EVENT_ARP_REPLY_LOST,
+  ST_EVENT_HINT_LOST,
+  ST_EVENT_MISS_LOST,
+  ST_EVENT_HC_LOST,
+  ST_MASTER_BUDGET_HIT,
+  ST_HC_PORT_DEFERRED,
+  ST_HC_TIMEOUT,
+  ST_HC_REFUSED,
+  ST_HC_NO_NEIGH,
+  ST_HC_NO_BUFFER,
+  ST_HC_PUBLISH_RETRY,
   ST_COUNT
 };
 
@@ -102,7 +115,7 @@ struct RsCounters {
 };
 
 /// RS 计数数组的容量（RS id 上限，id 不复用）
-constexpr uint32_t kMaxRsCounters = 16384;
+constexpr uint32_t kMaxRsCounters = kMaxRsId + 1; // 0 保留
 
 /// 一个 worker 的全部计数器
 struct alignas(RTE_CACHE_LINE_SIZE) WorkerStats {

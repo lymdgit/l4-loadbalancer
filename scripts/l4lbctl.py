@@ -23,16 +23,21 @@ import sys
 
 
 def request(path, command):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(path)
-    s.sendall((command + "\n").encode())
-    out = b""
-    while True:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        out += chunk
-    s.close()
+    line = command.encode() + b"\n"
+    if len(line) > 1024 or b"\n" in line[:-1] or b"\0" in line:
+        raise ValueError("expected one command of at most 1023 bytes")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(3)
+        s.connect(path)
+        s.sendall(line)
+        out = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out.extend(chunk)
+    if not out.endswith(b"\n"):
+        raise ValueError("incomplete reply; check service state before retrying")
     return out.decode(errors="replace")
 
 

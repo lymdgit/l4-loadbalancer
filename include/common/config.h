@@ -38,6 +38,7 @@ constexpr uint16_t kHcPortMax = 61999;
 /// 容量上限（控制面校验用）
 constexpr size_t kMaxServices = 64;
 constexpr size_t kMaxRsPerService = 256;
+constexpr uint32_t kMaxRsId = kMaxServices * kMaxRsPerService;
 constexpr size_t kMaxLocalIps = 64;
 
 /// 调度算法
@@ -95,6 +96,7 @@ struct LbConfig {
   bool log_stderr = true;          ///< 写文件的同时输出到 stderr
   uint32_t stats_interval = 10;    ///< 周期统计（含速率、忙碌率）的日志间隔（秒）
   uint32_t max_sessions = 1 << 20; ///< 所有 worker 合计
+  uint32_t pipeline_ring_size = 4096; ///< 每个 worker 的接收 ring，2 的幂
   TimeoutConf timeouts;
   bool toa = false;                ///< FULLNAT 下插入 TOA 选项透传客户端地址
   bool strip_tcp_timestamp = true; ///< FULLNAT 下去掉 SYN 中的 TCP timestamp

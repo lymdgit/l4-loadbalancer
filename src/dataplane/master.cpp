@@ -88,10 +88,13 @@ void preresolve(WorkerCtx &master, const Snapshot &snap) {
 
 void drain_master_events(WorkerCtx &master) {
   MasterEvent evs[64];
-  unsigned n;
-  do {
-    n = rte_ring_sc_dequeue_burst_elem(g_dp.master_ring, evs,
-                                       sizeof(MasterEvent), 64, nullptr);
+  // Bound work between timer, TX and QSBR progress points.
+  for (unsigned batch = 0; batch < 8; ++batch) {
+    unsigned remaining = 0;
+    unsigned n = rte_ring_sc_dequeue_burst_elem(
+        g_dp.master_ring, evs, sizeof(MasterEvent), 64, &remaining);
+    if (n + remaining > stat_get(g_dp.master_peak))
+      g_dp.master_peak.store(n + remaining, std::memory_order_relaxed);
     for (unsigned i = 0; i < n; ++i) {
       const MasterEvent &e = evs[i];
       switch (e.type) {
@@ -114,7 +117,10 @@ void drain_master_events(WorkerCtx &master) {
         break;
       }
     }
-  } while (n == 64);
+    if (n < 64)
+      return;
+  }
+  master.stats.add(ST_MASTER_BUDGET_HIT);
 }
 
 struct MasterTimers {
@@ -171,7 +177,7 @@ uint32_t master_loop(void *arg) {
   LOG_INFO("Master thread started (TX queue %u)", m.idx);
 
   while (g_running.load(std::memory_order_relaxed)) {
-    m.now_ms = (rte_get_tsc_cycles() - g_dp.start_tsc) * 1000 / g_dp.tsc_hz;
+    m.now_ms = g_dp.elapsed_ms(rte_get_tsc_cycles());
     m.now_tick = 1 + m.now_ms / 1000;
 
     drain_master_events(m);

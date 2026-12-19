@@ -198,12 +198,18 @@ bool Config::build() {
 
   auto &t = c.timeouts;
   bool ok = get_u32("global", "max_sessions", c.max_sessions, 1024, 1u << 26) &&
+            get_u32("global", "pipeline_ring_size", c.pipeline_ring_size,
+                    256, 65536) &&
             get_bool("global", "toa", c.toa) &&
             get_bool("global", "strip_tcp_timestamp", c.strip_tcp_timestamp) &&
             get_u32("global", "log_max_size_mb", c.log_max_size_mb, 1, 10240) &&
             get_u32("global", "log_max_files", c.log_max_files, 1, 100) &&
             get_bool("global", "log_stderr", c.log_stderr) &&
             get_u32("global", "stats_interval", c.stats_interval, 1, 3600);
+  if (c.pipeline_ring_size & (c.pipeline_ring_size - 1)) {
+    LOG_ERROR("config: pipeline_ring_size must be a power of two");
+    return false;
+  }
   // session_timeout：旧配置项，作为 ESTABLISHED 和 UDP 的超时
   uint32_t legacy_timeout = 0;
   ok = ok && get_u32("global", "session_timeout", legacy_timeout, 1, 86400);
@@ -411,6 +417,11 @@ bool Config::parse_legacy_services() {
       svc.port = static_cast<uint16_t>(port);
       svc.proto = proto;
       svc.rs = rs_list;
+      // Legacy DR uses one shared backend list for multiple VIP ports.
+      // The effective port (including health probes) is always the VIP port.
+      if (lb_.mode == ForwardMode::DR)
+        for (auto &rs : svc.rs)
+          rs.port = svc.port;
       lb_.services.push_back(svc);
     }
   }
@@ -444,6 +455,14 @@ bool Config::validate() {
       LOG_ERROR("config: service %s has too many real servers",
                 svc.name.c_str());
       return false;
+    }
+    if (c.mode == ForwardMode::DR) {
+      for (const auto &rs : svc.rs)
+        if (rs.port != svc.port) {
+          LOG_ERROR("config: DR service %s requires backend port %u",
+                    svc.name.c_str(), svc.port);
+          return false;
+        }
     }
     if (!keys.insert({svc.vip, svc.port, svc.proto}).second) {
       LOG_ERROR("config: duplicate service %s:%u/%s",

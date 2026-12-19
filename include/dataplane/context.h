@@ -49,7 +49,6 @@ constexpr uint16_t TX_RING_SIZE = 4096;
 constexpr unsigned MBUF_CACHE_SIZE = 512;
 constexpr uint16_t BURST_SIZE = 64;
 constexpr unsigned REDIRECT_RING_SIZE = 4096;
-constexpr unsigned RX_RING_ELEMS = 4096;   ///< pipeline：receiver -> worker
 /// master 线程的 RCU thread id（lcore id 都小于 RTE_MAX_LCORE）
 constexpr unsigned kMasterRcuId = RTE_MAX_LCORE;
 constexpr unsigned kRcuMaxThreads = RTE_MAX_LCORE + 1;
@@ -138,6 +137,16 @@ struct Dataplane {
 
   uint64_t tsc_hz = 0;
   uint64_t start_tsc = 0;
+
+  uint64_t elapsed_ms(uint64_t tsc) const {
+    // Multiplying the entire uptime by 1000 overflows after ~71 days at 3 GHz.
+    const uint64_t elapsed = tsc - start_tsc;
+    return elapsed / tsc_hz * 1000 + (elapsed % tsc_hz) * 1000 / tsc_hz;
+  }
+
+  // Single writer (master). Sampled outside the forwarding loop.
+  alignas(RTE_CACHE_LINE_SIZE) std::atomic<uint64_t> master_peak{0};
+  std::atomic<uint64_t> probe_lag_ms{0};
 };
 
 extern Dataplane g_dp;
@@ -158,7 +167,7 @@ RsTotal rs_total(uint32_t rs_id);
 uint64_t sessions_active(const StatsTotal &t);
 
 /// 向 master 发送事件（任意 worker 调用，ring 满时丢弃）
-void post_master_event(const MasterEvent &ev);
+void post_master_event(WorkerCtx &w, const MasterEvent &ev);
 
 } // namespace l4lb
 

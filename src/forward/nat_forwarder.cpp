@@ -115,6 +115,7 @@ void l4_checksum_full(struct rte_mbuf *m, IPv4Header *ip, uint8_t *l4,
     return;
   }
 #else
+  (void)meta;
   (void)offloads;
 #endif
   m->ol_flags = 0;
@@ -200,7 +201,7 @@ RewriteResult nat_rewrite(struct rte_mbuf *m, PacketMeta &meta,
     bool had_cksum = udp->checksum != 0;
     udp->src_port = rw.src_port;
     udp->dst_port = rw.dst_port;
-    if (hw) {
+    if (hw && had_cksum) {
       l4_checksum_full(m, ip, l4, meta, opt.tx_offloads);
     } else if (had_cksum) {
       L4Checksum::update_udp_checksum_ip(udp, old_src, rw.src_ip);
@@ -237,9 +238,8 @@ RewriteResult nat_rewrite_icmp_error(struct rte_mbuf *m, const PacketMeta &meta,
   iip->src_ip = inner.src_ip;
   iip->dst_ip = inner.dst_ip;
   ip_checksum(iip);
-  auto *ports = reinterpret_cast<uint16_t *>(base + info.inner_l4_offset);
-  ports[0] = inner.src_port;
-  ports[1] = inner.dst_port;
+  const uint16_t ports[] = {inner.src_port, inner.dst_port};
+  std::memcpy(base + info.inner_l4_offset, ports, sizeof(ports));
 
   // 外层
   ip->src_ip = outer_src;

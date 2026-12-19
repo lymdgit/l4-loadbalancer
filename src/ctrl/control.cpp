@@ -11,6 +11,8 @@
 #include "dataplane/worker.h"
 
 #include <cerrno>
+#include <chrono>
+#include <charconv>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -28,14 +30,9 @@ namespace l4lb {
 namespace {
 
 bool parse_u32(const std::string &s, uint32_t &out) {
-  if (s.empty())
-    return false;
-  char *end = nullptr;
-  unsigned long v = strtoul(s.c_str(), &end, 10);
-  if (*end || v > UINT32_MAX)
-    return false;
-  out = static_cast<uint32_t>(v);
-  return true;
+  auto end = s.data() + s.size();
+  auto r = std::from_chars(s.data(), end, out);
+  return r.ec == std::errc{} && r.ptr == end;
 }
 
 /// ip:port[:weight]
@@ -70,6 +67,8 @@ const char *kHelp =
 } // namespace
 
 std::string ControlServer::execute(const std::string &line) {
+  if (line.find('\0') != std::string::npos)
+    return "error: invalid command\n";
   std::istringstream is(line);
   std::vector<std::string> a;
   for (std::string t; is >> t;)
@@ -103,7 +102,7 @@ std::string ControlServer::execute(const std::string &line) {
     if (!parse_rs_spec(a[2], rs))
       return "error: expected ip:port[:weight]\n";
     uint32_t new_id = 0;
-    err = mgr.add_rs(static_cast<uint16_t>(id), rs, new_id);
+    err = mgr.add_rs(id, rs, new_id);
     if (err.empty()) {
       mgr.publish();
       return "ok rs " + std::to_string(new_id) + "\n";
@@ -113,7 +112,7 @@ std::string ControlServer::execute(const std::string &line) {
   } else if (cmd == "log" && a.size() == 2) {
     Logger::instance().set_level(a[1]);
     return "ok\n";
-  } else if (cmd == "quit") {
+  } else if (cmd == "quit" && a.size() == 1) {
     g_running.store(false, std::memory_order_relaxed);
     return "ok, shutting down\n";
   } else {
@@ -126,12 +125,36 @@ std::string ControlServer::execute(const std::string &line) {
 }
 
 bool ControlServer::start(const std::string &path) {
+  stop_.store(false);
+  if (!path.empty() && !listen_on(path))
+    return false;
+  if (g_dp.cfg.health.enabled) {
+    if (rte_thread_create_control(&health_thread_, "l4lb-health", health_main,
+                                  this) != 0) {
+      stop();
+      return false;
+    }
+    health_started_ = true;
+  }
+  return true;
+}
+
+uint32_t ControlServer::health_main(void *self) {
+  auto &ctl = *static_cast<ControlServer *>(self);
+  while (!ctl.stop_.load()) {
+    ctl.drain_health();
+    poll(nullptr, 0, 20);
+  }
+  return 0;
+}
+
+bool ControlServer::listen_on(const std::string &path) {
   path_ = path;
   if (path.size() >= sizeof(sockaddr_un::sun_path)) {
     LOG_ERROR("control socket path too long: %s", path.c_str());
     return false;
   }
-  listen_fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  listen_fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (listen_fd_ < 0) {
     LOG_ERROR("control socket: %s", strerror(errno));
     return false;
@@ -140,11 +163,14 @@ bool ControlServer::start(const std::string &path) {
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
   strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-  unlink(path.c_str()); // 上次异常退出残留的 socket 文件
-  mode_t old = umask(0177);  // 0600：只有 root 能连接
+  // Never remove an existing file or steal a live instance's endpoint.
+  // A stale socket must be cleared by the service supervisor.
+  mode_t old = umask(0177);  // 0600：限运行用户
   int ret = bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
   umask(old);
   if (ret < 0 || listen(listen_fd_, 8) < 0) {
+    if (ret == 0)
+      unlink(path.c_str());
     LOG_ERROR("control socket %s: %s", path.c_str(), strerror(errno));
     close(listen_fd_);
     listen_fd_ = -1;
@@ -153,6 +179,7 @@ bool ControlServer::start(const std::string &path) {
   // 控制线程：DPDK 把它绑到 -l 之外的 CPU，不与 receiver / worker 抢核
   if (rte_thread_create_control(&thread_, "l4lb-ctl", thread_main, this) != 0) {
     LOG_ERROR("control socket: failed to create thread");
+    unlink(path.c_str());
     close(listen_fd_);
     listen_fd_ = -1;
     return false;
@@ -172,6 +199,9 @@ void ControlServer::stop() {
   if (started_)
     rte_thread_join(thread_, nullptr);
   started_ = false;
+  if (health_started_)
+    rte_thread_join(health_thread_, nullptr);
+  health_started_ = false;
   if (listen_fd_ >= 0) {
     close(listen_fd_);
     unlink(path_.c_str());
@@ -190,33 +220,62 @@ void ControlServer::drain_health() {
   g_dp.snapshots.publish();
 }
 
+void ControlServer::serve(int fd) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + seconds(1);
+  auto ready = [&](short events) {
+    while (!stop_.load()) {
+      auto left = duration_cast<milliseconds>(deadline - steady_clock::now());
+      if (left.count() <= 0)
+        break;
+      pollfd pfd{fd, events, 0};
+      int rc = poll(&pfd, 1, left.count() < 50 ? int(left.count()) : 50);
+      if (rc > 0)
+        return (pfd.revents & events) != 0;
+      if (rc < 0 && errno != EINTR)
+        break;
+    }
+    return false;
+  };
+
+  std::string line;
+  char buf[256];
+  while (ready(POLLIN)) {
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+      continue;
+    if (n <= 0)
+      return;
+    line.append(buf, n);
+    auto eol = line.find('\n');
+    if (line.size() > 1024)
+      return;
+    if (eol == std::string::npos)
+      continue;
+    if (eol + 1 != line.size())
+      return;
+    std::string reply = execute(line.substr(0, eol));
+    for (size_t off = 0; off < reply.size() && ready(POLLOUT);) {
+      n = send(fd, reply.data() + off, reply.size() - off, MSG_NOSIGNAL);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN))
+        continue;
+      if (n <= 0)
+        break;
+      off += size_t(n);
+    }
+    return;
+  }
+}
+
 void ControlServer::run() {
   while (!stop_.load()) {
-    drain_health();
-    struct pollfd pfd = {listen_fd_, POLLIN, 0};
+    pollfd pfd{listen_fd_, POLLIN, 0};
     if (poll(&pfd, 1, 100) <= 0)
       continue;
-    int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+    int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0)
       continue;
-    // 读一行命令（最多 1KB，等待 1 秒）
-    std::string line;
-    char buf[256];
-    struct pollfd cfd = {fd, POLLIN, 0};
-    while (line.find('\n') == std::string::npos && line.size() < 1024 &&
-           poll(&cfd, 1, 1000) > 0) {
-      ssize_t n = read(fd, buf, sizeof(buf));
-      if (n <= 0)
-        break;
-      line.append(buf, n);
-    }
-    std::string reply = execute(line.substr(0, line.find('\n')));
-    for (size_t off = 0; off < reply.size();) {
-      ssize_t n = write(fd, reply.data() + off, reply.size() - off);
-      if (n <= 0)
-        break;
-      off += n;
-    }
+    serve(fd);
     close(fd);
   }
 }

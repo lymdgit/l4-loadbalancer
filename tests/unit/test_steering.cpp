@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <set>
+#include <cstring>
 
 using namespace l4lb;
 
@@ -27,7 +28,9 @@ static const Vec kVecs[] = {
 TEST(toeplitz_vectors) {
   uint16_t reta[4] = {0, 1, 2, 3};
   Steering st;
-  st.init_hw(4, Steering::kDefaultRssKey, reta, 4, true, false);
+  alignas(4) uint8_t key[Steering::kRssKeyLen + 1];
+  std::memcpy(key + 1, Steering::kDefaultRssKey, Steering::kRssKeyLen);
+  st.init_hw(4, key + 1, reta, 4, true, false);
   for (const auto &v : kVecs) {
     FiveTuple t(ip(v.src), ip(v.dst), htons(v.sport), htons(v.dport), 6);
     CHECK_EQ(st.rss_hash(t, false), v.h_ip);

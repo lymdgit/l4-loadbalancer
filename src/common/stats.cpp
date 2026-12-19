@@ -46,6 +46,18 @@ const char *stat_name(Stat id) {
       "toa_no_room",
       "ts_stripped",
       "hc_resp",
+      "event_arp_request_lost",
+      "event_arp_reply_lost",
+      "event_hint_lost",
+      "event_miss_lost",
+      "event_hc_lost",
+      "master_budget_hit",
+      "hc_port_deferred",
+      "hc_timeout",
+      "hc_refused",
+      "hc_no_neigh",
+      "hc_no_buffer",
+      "hc_publish_retry",
   };
   return id < ST_COUNT ? names[id] : "?";
 }

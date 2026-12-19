@@ -89,3 +89,22 @@ perf report --no-children --sort symbol
 这台 VM 不支持硬件计数器（`perf stat` 的 cycles 显示 not supported），只能采样。
 
 完整方案、实测结果和排查记录见 `docs/压测方案.md`、`docs/PPS测试与性能排查.md`。
+
+## 调整 pipeline 队列
+
+`PIPELINE_RING_SIZE` 默认为 4096。比较不同深度时保持核数、发包速率、流数和包长一致，按压测前后差值观察 `stat.drop_rx_ring`、`stat.tx_full`、发包端 tx_fail、reflect_fail 和客户端收到的包数。扩大接收队列会增加每核内存和可能的排队时间，无法消除发送队列拥塞。
+
+```bash
+sudo PIPELINE_RING_SIZE=16384 RATES=200000 DURATION=15 WORKERS=1 tests/perf/memif_bench.sh
+```
+
+## 无大页复现
+
+`MEMIF_RSIZE` 为 memif 每队列的描述符数量以 2 为底的对数，需两端一致。省略时保留驱动默认值。下列命令仅适用于已构建程序且可加载 memif PMD 的环境。
+
+```bash
+NO_HUGE=1 GEN_LCORES=3-5 MEMIF_RSIZE=14 PIPELINE_RING_SIZE=16384 \
+  RATES=200000 DURATION=15 bash tests/perf/memif_bench.sh
+```
+
+每档保存原始 before、after、delta 和发包器数据。先对照发包器的 tx、tx_fail、reflect_fail、to_client，再分析 LB 丢包来源。无大页模式设置 --no-shconf，不验证 EAL 多进程共享。

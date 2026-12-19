@@ -8,6 +8,7 @@
 #include "common/logger.h"
 #include <arpa/inet.h>
 #include <sstream>
+#include <chrono>
 
 #include <rte_hash_crc.h>
 #include <rte_rcu_qsbr.h>
@@ -88,6 +89,11 @@ void Snapshot::index() {
 // ============================================================================
 
 bool SnapshotManager::init(const LbConfig &cfg, struct rte_rcu_qsbr *qsbr) {
+  if (cfg.services.size() > kMaxServices || !services_.empty())
+    return false;
+  for (const auto &svc : cfg.services)
+    if (svc.rs.size() > kMaxRsPerService)
+      return false;
   qsbr_ = qsbr;
   mode_ = cfg.mode;
   local_ips_ = cfg.mode == ForwardMode::NAT ? cfg.local_ips
@@ -145,18 +151,20 @@ std::string SnapshotManager::set_enabled(uint32_t rs_id, bool enabled) {
   return "";
 }
 
-std::string SnapshotManager::add_rs(uint16_t svc_idx, const RsConf &rs,
+std::string SnapshotManager::add_rs(uint32_t svc_idx, const RsConf &rs,
                                     uint32_t &new_id) {
   std::lock_guard<std::mutex> lock(mu_);
   if (svc_idx >= services_.size())
     return "no such service " + std::to_string(svc_idx);
   auto &svc = services_[svc_idx];
+  if (mode_ == ForwardMode::DR && rs.port != svc.conf.port)
+    return "DR backend port must match service port";
   if (svc.rs.size() >= kMaxRsPerService)
     return "too many real servers in service";
   for (const auto &r : svc.rs)
     if (r.conf.ip == rs.ip && r.conf.port == rs.port)
       return "rs already exists (id " + std::to_string(r.id) + ")";
-  if (next_rs_id_ >= kMaxRsId)
+  if (next_rs_id_ > kMaxRsId)
     return "rs id space exhausted";
   DesiredRs r;
   r.id = next_rs_id_++;
@@ -233,6 +241,9 @@ Snapshot *SnapshotManager::build() const {
 }
 
 void SnapshotManager::publish() {
+  using namespace std::chrono;
+  const auto start = steady_clock::now();
+  std::lock_guard<std::mutex> writer(publish_mu_);
   Snapshot *old;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -244,6 +255,10 @@ void SnapshotManager::publish() {
     if (qsbr_)
       rte_rcu_qsbr_synchronize(qsbr_, RTE_QSBR_THRID_INVALID);
     delete old;
+    const uint64_t us =
+        duration_cast<microseconds>(steady_clock::now() - start).count();
+    if (us > peak_publish_us())
+      peak_publish_us_.store(us, std::memory_order_relaxed);
   }
 }
 
@@ -279,6 +294,7 @@ std::string SnapshotManager::describe() const {
          << (r.healthy ? "up" : "down") << "\n";
     }
   }
+  os << "remaining_rs_ids " << (kMaxRsId + 1 - next_rs_id_) << "\n";
   return os.str();
 }
 

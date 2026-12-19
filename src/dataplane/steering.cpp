@@ -38,8 +38,9 @@ void Steering::init_hw(uint16_t num_workers, const uint8_t *rss_key,
   for (uint16_t i = 0; i < reta_size && i < kMaxReta; ++i)
     reta_owner_[i] = static_cast<uint16_t>(reta[i] % n_);
   // rte_softrss_be 要求 key 预先按 32 位字转换字节序
-  rte_convert_rss_key(reinterpret_cast<const uint32_t *>(rss_key),
-                      reinterpret_cast<uint32_t *>(key_be_), kRssKeyLen);
+  uint32_t words[kRssKeyLen / sizeof(uint32_t)];
+  std::memcpy(words, rss_key, sizeof(words));
+  rte_convert_rss_key(words, reinterpret_cast<uint32_t *>(key_be_), kRssKeyLen);
 }
 
 uint32_t Steering::rss_hash(const FiveTuple &t, bool l4) const {

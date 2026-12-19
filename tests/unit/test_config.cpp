@@ -22,6 +22,7 @@ TEST(new_format) {
 [global]
 mode = nat
 max_sessions = 100000
+pipeline_ring_size = 16384
 toa = on
 tcp_established_timeout = 600
 [network]
@@ -48,6 +49,7 @@ server1 = 10.0.0.13:53
   CHECK(c.mode == ForwardMode::NAT);
   CHECK(c.toa);
   CHECK_EQ(c.max_sessions, 100000u);
+  CHECK_EQ(c.pipeline_ring_size, 16384u);
   CHECK_EQ(c.timeouts.tcp_established, 600u);
   CHECK_EQ(c.local_ips.size(), size_t(2));
   CHECK_EQ(c.hc_src, inet_addr("10.0.0.2"));
@@ -61,6 +63,12 @@ server1 = 10.0.0.13:53
   CHECK_EQ(web.rs[1].port, 8080);
   CHECK_EQ(web.rs[1].weight, 20u);
   CHECK_EQ(int(web.rs[1].mac[5]), 0x12);
+}
+
+TEST(pipeline_ring_limits) {
+  for (unsigned size : {0u, 255u, 4095u, 65537u})
+    CHECK(!load("[global]\npipeline_ring_size=" + std::to_string(size) +
+                "\n[service.web]\nvip=10.0.0.1\nport=80\nserver1=10.0.0.2:80\n"));
 }
 
 TEST(legacy_format) {
@@ -82,6 +90,9 @@ hc_src = 192.168.154.140
   const auto &c = Config::instance().lb();
   CHECK(c.mode == ForwardMode::DR);
   CHECK_EQ(c.services.size(), size_t(4)); // 2 端口 x TCP/UDP
+  for (const auto &svc : c.services)
+    for (const auto &rs : svc.rs)
+      CHECK_EQ(rs.port, svc.port);
   CHECK_EQ(c.timeouts.tcp_established, 30u);
   CHECK_EQ(c.timeouts.tcp_syn, 10u);
   CHECK_EQ(int(c.vip_mac[0]), 0x00);
@@ -90,6 +101,8 @@ hc_src = 192.168.154.140
 
 TEST(rejects_bad_input) {
   Logger::instance().set_level(LogLevel::OFF);
+  CHECK(!load("[global]\nmode=dr\n[service.web]\nvip=10.0.0.1\n"
+              "port=80\nserver1=10.0.0.2:8080\n"));
   CHECK(!load("[global]\nmode = foo\n[vip]\nip=1.1.1.1\n"));
   CHECK(!load("[vip]\nip = 999.1.1.1\n[realserver]\ncount=1\nserver1=1.1.1.1:80\n"));
   CHECK(!load("[vip]\nip = 1.1.1.1\n[realserver]\ncount=1\nserver1=1.1.1.1:70000\n"));

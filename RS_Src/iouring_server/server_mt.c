@@ -10,7 +10,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "../http_bench.h"
+#ifndef PORT
 #define PORT 80
+#endif
 #define QUEUE_DEPTH 4096 // io_uring queue depth
 #define NUM_THREADS 4    // Match simple_server_mt.c
 
@@ -26,11 +29,10 @@ struct request {
   int fd;
   int type;
   char buffer[1024];
-  struct iovec iov[1];
-  struct msghdr msg; // For recvmsg/sendmsg if needed, but we use read/write
+  struct http_stream stream;
 };
 
-static volatile unsigned long long total_requests = 0;
+static _Atomic unsigned long long total_requests = 0;
 
 void *stats_thread(void *arg) {
   (void)arg;
@@ -45,33 +47,18 @@ void *stats_thread(void *arg) {
   return NULL;
 }
 
-const char *response = "HTTP/1.1 200 OK\r\n"
-                       "Content-Length: 2\r\n"
-                       "Connection: keep-alive\r\n"
-                       "\r\n"
-                       "OK";
-const int response_len = 64;
-
-void set_nonblock(int fd) {
-  int flags = fcntl(fd, F_GETFL, 0);
-  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-// Helper to get a fresh request structure
-struct request *get_request(int fd, int type) {
-  struct request *req = malloc(sizeof(struct request));
-  if (!req)
-    return NULL;
-  req->fd = fd;
-  req->type = type;
-  return req;
+static struct io_uring_sqe *next_sqe(struct io_uring *ring) {
+  struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+  if (!sqe && io_uring_submit(ring) >= 0)
+    sqe = io_uring_get_sqe(ring);
+  return sqe;
 }
 
 // Add Accept request to ring
 void add_accept_request(struct io_uring *ring, int server_fd,
                         struct sockaddr_in *client_addr, socklen_t *client_len,
                         struct request *req) {
-  struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+  struct io_uring_sqe *sqe = next_sqe(ring);
   if (!sqe) {
     fprintf(stderr, "Could not get SQE (Accept)\n");
     return;
@@ -83,32 +70,22 @@ void add_accept_request(struct io_uring *ring, int server_fd,
   io_uring_sqe_set_data(sqe, req);
 }
 
-// Add Read request
-void add_read_request(struct io_uring *ring, int client_fd) {
-  struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+static void schedule_io(struct io_uring *ring, struct request *req) {
+  struct io_uring_sqe *sqe = next_sqe(ring);
   if (!sqe) {
-    fprintf(stderr, "Could not get SQE (Read)\n");
+    close(req->fd);
+    free(req);
     return;
   }
-  struct request *req = get_request(client_fd, OP_READ);
-  if (!req)
-    return;
-
-  io_uring_prep_recv(sqe, client_fd, req->buffer, sizeof(req->buffer), 0);
-  io_uring_sqe_set_data(sqe, req);
-}
-
-// Add Write request
-void add_write_request(struct io_uring *ring, int client_fd,
-                       struct request *req) {
-  struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-  if (!sqe) {
-    fprintf(stderr, "Could not get SQE (Write)\n");
-    return;
+  if (req->stream.pending) {
+    req->type = OP_WRITE;
+    unsigned off = req->stream.sent;
+    io_uring_prep_send(sqe, req->fd, response + off, response_len - off,
+                       MSG_NOSIGNAL);
+  } else {
+    req->type = OP_READ;
+    io_uring_prep_recv(sqe, req->fd, req->buffer, sizeof(req->buffer), 0);
   }
-
-  req->type = OP_WRITE;
-  io_uring_prep_send(sqe, client_fd, response, response_len, 0);
   io_uring_sqe_set_data(sqe, req);
 }
 
@@ -147,8 +124,8 @@ void *worker_thread(void *arg) {
   // Initial Accept Submission
   struct sockaddr_in client_addr;
   socklen_t client_len = sizeof(client_addr);
-  struct request *accept_req =
-      malloc(sizeof(struct request)); // Permanent accept req
+  struct request accept_ctx = {0};
+  struct request *accept_req = &accept_ctx;
   add_accept_request(&ring, server_fd, &client_addr, &client_len, accept_req);
 
   // Initial submit not strictly necessary if we use submit_and_wait, but good
@@ -175,40 +152,30 @@ void *worker_thread(void *arg) {
 
       if (req->type == OP_ACCEPT) {
         if (res >= 0) {
-          add_read_request(&ring, res); // res is client_fd
+          struct request *client = calloc(1, sizeof(*client));
+          if (client) {
+            client->fd = res;
+            schedule_io(&ring, client);
+          } else {
+            close(res);
+          }
         } else {
           fprintf(stderr, "Accept failed: %d\n", res);
         }
         // Always re-arm accept to keep server alive
         add_accept_request(&ring, server_fd, &client_addr, &client_len, req);
 
-      } else if (req->type == OP_READ) {
-        if (res > 0) {
-          add_write_request(&ring, req->fd, req);
-        } else {
-          // 0 = closed, < 0 = error
-          close(req->fd);
-          free(req);
-        }
-
-      } else if (req->type == OP_WRITE) {
-        if (res > 0) {
-          __sync_fetch_and_add(&total_requests, 1);
-          // Keep-alive: read again
-          req->type = OP_READ;
-          struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
-          if (sqe) {
-            io_uring_prep_recv(sqe, req->fd, req->buffer, sizeof(req->buffer),
-                               0);
-            io_uring_sqe_set_data(sqe, req);
-          } else {
-            close(req->fd);
-            free(req);
-          }
-        } else {
-          close(req->fd);
-          free(req);
-        }
+      } else if (res == -EINTR || res == -EAGAIN) {
+        schedule_io(&ring, req);
+      } else if (res <= 0 ||
+                 (req->type == OP_READ &&
+                  consume_headers(&req->stream, req->buffer, res) < 0)) {
+        close(req->fd);
+        free(req);
+      } else {
+        if (req->type == OP_WRITE && advance_response(&req->stream, res))
+          ++total_requests;
+        schedule_io(&ring, req);
       }
     }
 

@@ -33,9 +33,6 @@ struct rte_rcu_qsbr;
 
 namespace l4lb {
 
-/// RS id 上限（不复用）：与每个 worker 的 RS 计数数组大小一致
-constexpr uint32_t kMaxRsId = kMaxRsCounters;
-
 /// 快照中的一个 RS
 struct RsState {
   uint32_t id;
@@ -127,12 +124,13 @@ public:
   // ---- 控制面修改，返回错误信息（空字符串表示成功）----
   std::string set_weight(uint32_t rs_id, uint32_t weight);
   std::string set_enabled(uint32_t rs_id, bool enabled);
-  std::string add_rs(uint16_t svc_idx, const RsConf &rs, uint32_t &new_id);
+  std::string add_rs(uint32_t svc_idx, const RsConf &rs, uint32_t &new_id);
   std::string del_rs(uint32_t rs_id);
   void set_health(uint32_t rs_id, bool healthy);
 
   /// 用期望状态构建新快照并替换；等待所有 worker 离开旧快照后释放旧快照
   void publish();
+  uint64_t peak_publish_us() const { return stat_get(peak_publish_us_); }
 
   /// 文本形式的服务/RS 列表（控制命令 services）
   std::string describe() const;
@@ -168,6 +166,8 @@ private:
   DesiredRs *find_rs(uint32_t rs_id, uint16_t *svc_idx = nullptr);
   Snapshot *build() const;
 
+  std::mutex publish_mu_; // Serialize publishers, never held by QSBR readers.
+  std::atomic<uint64_t> peak_publish_us_{0};
   mutable std::mutex mu_;
   ForwardMode mode_ = ForwardMode::NAT;
   std::vector<IPv4Addr> local_ips_;

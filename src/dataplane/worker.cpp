@@ -356,6 +356,9 @@ std::string format_counters() {
      << "drops " << t.drops() << "\n";
   for (unsigned i = 0; i < ST_COUNT; ++i)
     os << "stat." << stat_name(static_cast<Stat>(i)) << " " << t.c[i] << "\n";
+  os << "master_queue_peak " << stat_get(g_dp.master_peak) << "\n"
+     << "hc_max_lag_ms " << stat_get(g_dp.probe_lag_ms) << "\n"
+     << "snapshot_max_publish_us " << g_dp.snapshots.peak_publish_us() << "\n";
   // 各线程忙碌时间（有包处理的轮次）和处理的包数：delta 据此算区间忙碌率、每包周期
   auto busy_ns = [](const WorkerStats &st) {
     return static_cast<uint64_t>(static_cast<double>(st.busy()) * 1e9 /
@@ -518,7 +521,7 @@ int worker_loop(void *arg) {
 
     // 【降频】每 1024 轮读一次时钟，推进时间轮
     if (unlikely((++loops & 1023) == 0)) {
-      w.now_ms = (rte_get_tsc_cycles() - g_dp.start_tsc) * 1000 / g_dp.tsc_hz;
+      w.now_ms = g_dp.elapsed_ms(rte_get_tsc_cycles());
       w.now_tick = 1 + w.now_ms / 1000;
       size_t n = w.sessions.expire(w.now_tick);
       if (n)
