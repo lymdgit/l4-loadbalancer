@@ -208,11 +208,19 @@ Session *create_fullnat(WorkerCtx &w, const Snapshot &snap,
 Session *new_session(WorkerCtx &w, const Snapshot &snap, const Service &svc,
                      const FiveTuple &tuple, const EthernetHeader *eth,
                      Stat &fail) {
-  int pick = svc.sched.pick(tuple, w.idx);
+  auto &limits = g_dp.limits;
+  if (svc.max_connections && !limits.service[svc.idx].acquire(svc.max_connections)) {
+    fail = ST_DROP_SVC_LIMIT;
+    return nullptr;
+  }
+  int pick = svc.sched.admit(tuple, w.idx, w.rs_stats, limits);
+  if (pick < 0)
+    pick = svc.standby.admit(tuple, w.idx, w.rs_stats, limits);
   if (pick < 0) {
-    LOG_RATELIMIT(l4lb::LogLevel::WARN, 1, "No available backend for %s",
-                  svc.name.c_str());
-    fail = ST_DROP_NO_RS;
+    if (svc.max_connections)
+      limits.service[svc.idx].release();
+    fail = svc.sched.empty() && svc.standby.empty() ? ST_DROP_NO_RS
+                                                    : ST_DROP_RS_LIMIT;
     return nullptr;
   }
   const RsState &rs = *svc.rs[pick];
@@ -228,11 +236,23 @@ Session *new_session(WorkerCtx &w, const Snapshot &snap, const Service &svc,
     if (!s)
       fail = ST_DROP_TABLE_FULL;
   }
-  if (!s)
+  if (!s) {
+    if (rs.max_connections)
+      limits.backend[rs.id].release();
+    if (svc.max_connections)
+      limits.service[svc.idx].release();
     return nullptr;
+  }
 
-  s->rs_id = rs.id;
-  s->svc_idx = svc.idx;
+  // From this point SessionTable::remove owns both reservations, including
+  // rollback on neighbor/TTL failure and timer-wheel expiry.
+  if (rs.max_connections)
+    s->flags |= SF_RS_LIMIT;
+  if (svc.max_connections)
+    s->flags |= SF_SVC_LIMIT;
+  w.sessions.account(*s, svc.idx, rs.id);
+  if (rs.backup)
+    w.stats.add(ST_BACKUP_NEW);
   s->state = tcp ? TcpState::NONE : TcpState::UDP;
   memcpy(s->cli_src_mac.data(), eth->src_mac, 6);
   if (snap.mode == ForwardMode::NAT && tcp && cfg.toa)

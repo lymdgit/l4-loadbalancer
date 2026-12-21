@@ -18,12 +18,43 @@
 
 namespace l4lb {
 
+const char *sched_name(SchedulerType type) {
+  static constexpr const char *names[] = {
+      "wrr", "maglev", "lc", "wlc", "p2c", "weighted_p2c", "random",
+      "weighted_random", "sed", "nq", "failover"};
+  return names[static_cast<unsigned>(type)];
+}
+
+const char *hash_key_name(HashKey key) {
+  static constexpr const char *names[] = {
+      "five_tuple", "src_ip", "src_ip_port", "src_dst_ip"};
+  return names[static_cast<unsigned>(key)];
+}
+
+bool uses_load(SchedulerType t) {
+  using T = SchedulerType;
+  return t == T::LC || t == T::WLC || t == T::P2C || t == T::WEIGHTED_P2C ||
+         t == T::SED || t == T::NQ;
+}
+
+bool uses_weight(SchedulerType t) {
+  using T = SchedulerType;
+  return t != T::LC && t != T::P2C && t != T::RANDOM && t != T::FAILOVER;
+}
+
 namespace {
 
 const char *proto_name(uint8_t proto) { return proto == 17 ? "udp" : "tcp"; }
 
-const char *sched_name(SchedulerType s) {
-  return s == SchedulerType::MAGLEV ? "maglev" : "wrr";
+bool parse_scheduler(const std::string &name, SchedulerType &out) {
+  for (unsigned i = 0; i <= static_cast<unsigned>(SchedulerType::FAILOVER); ++i) {
+    auto t = static_cast<SchedulerType>(i);
+    if (name == sched_name(t)) {
+      out = t;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool in_port_range(uint32_t p, uint32_t lo, uint32_t hi) {
@@ -347,33 +378,102 @@ bool Config::parse_services() {
     }
 
     std::string sched = to_lower(get(name, "scheduler", "wrr"));
-    if (sched == "wrr" || sched == "rr") {
-      svc.sched = SchedulerType::WRR;
-    } else if (sched == "maglev" || sched == "consistent_hash") {
-      svc.sched = SchedulerType::MAGLEV;
-    } else {
-      LOG_ERROR("config [%s] scheduler = '%s': expected wrr or maglev",
-                name.c_str(), sched.c_str());
+    if (sched == "rr")
+      sched = "wrr"; // legacy alias
+    if (sched == "sh") {
+      svc.hash_key = HashKey::SRC_IP;
+      sched = "maglev";
+    }
+    if (sched == "consistent_hash")
+      sched = "maglev";
+    if (!parse_scheduler(sched, svc.sched)) {
+      LOG_ERROR("config [%s] unknown scheduler '%s'", name.c_str(), sched.c_str());
+      return false;
+    }
+    if (sec.second.count("hash_key")) {
+      auto key = to_lower(get(name, "hash_key"));
+      if (svc.sched != SchedulerType::MAGLEV ||
+          (to_lower(get(name, "scheduler")) == "sh" && key != "src_ip")) {
+        LOG_ERROR("config [%s] incompatible hash_key", name.c_str());
+        return false;
+      }
+      if (key == "src_ip") svc.hash_key = HashKey::SRC_IP;
+      else if (key == "src_ip_port") svc.hash_key = HashKey::SRC_IP_PORT;
+      else if (key == "src_dst_ip") svc.hash_key = HashKey::SRC_DST_IP;
+      else if (key == "five_tuple") svc.hash_key = HashKey::FIVE_TUPLE;
+      else {
+        LOG_ERROR("config [%s] invalid hash_key", name.c_str());
+        return false;
+      }
+    }
+    if (sec.second.count("load_metric") &&
+        (!uses_load(svc.sched) ||
+         to_lower(get(name, "load_metric")) != "active_connections")) {
+      LOG_ERROR("config [%s] unsupported load_metric", name.c_str());
+      return false;
+    }
+    if (!get_u32(name, "max_connections", svc.max_connections, 0, 1u << 26) ||
+        !get_u32(name, "slow_start", svc.slow_start, 0, 86400))
+      return false;
+    if (svc.slow_start && !uses_weight(svc.sched)) {
+      LOG_ERROR("config [%s] slow_start requires weighted scheduling", name.c_str());
       return false;
     }
 
-    // serverN / rsN，按 N 排序，保证 RS 顺序稳定
+    // Keep the original serverN / rsN spelling for per-backend options.
     std::map<unsigned long, std::string> servers;
+    std::set<std::string> option_owners;
     for (const auto &kv : sec.second) {
-      for (const char *prefix : {"server", "rs"}) {
-        size_t plen = strlen(prefix);
-        if (kv.first.compare(0, plen, prefix) == 0 && kv.first.size() > plen &&
-            isdigit(static_cast<unsigned char>(kv.first[plen]))) {
-          servers[strtoul(kv.first.c_str() + plen, nullptr, 10)] = kv.second;
-        }
+      const std::string &key = kv.first;
+      if (key == "vip" || key == "port" || key == "proto" ||
+          key == "scheduler" || key == "load_metric" || key == "hash_key" ||
+          key == "max_connections" || key == "slow_start") {
+        if (!kv.second.empty())
+          continue;
+        LOG_ERROR("config [%s] empty option %s", name.c_str(), key.c_str());
+        return false;
+      }
+      size_t start = key.rfind("server", 0) == 0 ? 6 :
+                     key.rfind("rs", 0) == 0 ? 2 : 0;
+      if (!start || start >= key.size() || !isdigit((unsigned char)key[start])) {
+        LOG_ERROR("config [%s] invalid option %s", name.c_str(), key.c_str());
+        return false;
+      }
+      char *end = nullptr;
+      errno = 0;
+      unsigned long index = strtoul(key.c_str() + start, &end, 10);
+      const std::string suffix(end);
+      if (errno || kv.second.empty() ||
+          (!suffix.empty() && suffix != "_max_connections" && suffix != "_backup")) {
+        LOG_ERROR("config [%s] invalid backend option %s", name.c_str(), key.c_str());
+        return false;
+      }
+      if (!suffix.empty())
+        option_owners.insert(key.substr(0, key.size() - suffix.size()));
+      else if (!servers.emplace(index, key).second) {
+        LOG_ERROR("config [%s] duplicate backend index %lu", name.c_str(), index);
+        return false;
       }
     }
+    std::set<std::pair<IPv4Addr, uint16_t>> endpoints;
     for (const auto &kv : servers) {
+      const auto &key = kv.second;
+      option_owners.erase(key);
       RsConf rs;
-      if (!parse_rs("[" + name + "] server" + std::to_string(kv.first),
-                    kv.second, rs))
+      if (!parse_rs("[" + name + "] " + key, get(name, key), rs) ||
+          !get_u32(name, key + "_max_connections", rs.max_connections, 0, 1u << 26) ||
+          !get_bool(name, key + "_backup", rs.backup))
         return false;
+      if (!endpoints.emplace(rs.ip, rs.port).second) {
+        LOG_ERROR("config [%s] duplicate backend %s", name.c_str(), key.c_str());
+        return false;
+      }
       svc.rs.push_back(rs);
+    }
+    if (!option_owners.empty()) {
+      LOG_ERROR("config [%s] option for missing backend %s", name.c_str(),
+                option_owners.begin()->c_str());
+      return false;
     }
     lb_.services.push_back(svc);
   }

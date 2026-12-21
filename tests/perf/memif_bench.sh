@@ -19,6 +19,7 @@
 #   GEN_LCORES=8-10     发包器的 lcore（main + 发包 + 收包）
 #   RATES               发包速率（pps，0 = 尽力），默认 "500000 1000000 2000000 3000000 0"
 #   DURATION=10         每档秒数
+#   SCHEDULER          服务调度算法，默认 maglev
 #   FLOWS=10000         并发流数（会话数）
 #   SIZE=60             帧长（加 FCS 为 64 字节）
 #   REFLECT=1           1：回射（入站 + 回程，每包 2 次转发）；0：只测入站
@@ -47,7 +48,6 @@ LBPID=
 
 log() { echo "[memif] $*"; }
 die() { echo "[memif] error: $*" >&2; exit 1; }
-
 cleanup() {
   if [ -n "$LBPID" ] && kill -0 "$LBPID" 2>/dev/null; then
     kill -INT "$LBPID"
@@ -56,6 +56,12 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+SCHEDULER=${SCHEDULER:-maglev}
+case "$SCHEDULER" in
+  wrr|rr|maglev|consistent_hash|sh|lc|wlc|p2c|weighted_p2c|random|weighted_random|sed|nq|failover) ;;
+  *) die "invalid SCHEDULER" ;;
+esac
 
 EAL_ARGS=(--no-pci)
 if [ "${NO_HUGE:-0}" = 1 ]; then
@@ -115,7 +121,7 @@ socket = $CTL
 vip = 10.0.0.1
 port = 9
 proto = udp
-scheduler = maglev
+scheduler = $SCHEDULER
 server1 = 10.0.0.11:9:1:02:00:00:00:00:11
 server2 = 10.0.0.12:9:1:02:00:00:00:00:12
 EOF
@@ -137,7 +143,7 @@ mkdir -p "$OUT"
 {
   echo "date: $(date -Is)  commit: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo +dirty)"
   echo "cpu: $(LC_ALL=C lscpu | awk -F: '/^Model name/ {print $2; exit}' | xargs), $(nproc) vCPU"
-  echo "l4lb: pipeline, $WORKERS worker(s), ring $PIPELINE_RING_SIZE, lcores $LB_LCORES; gen lcores $GEN_LCORES"
+  echo "l4lb: pipeline, scheduler=$SCHEDULER, $WORKERS worker(s), ring $PIPELINE_RING_SIZE, lcores $LB_LCORES; gen lcores $GEN_LCORES"
   echo "device: $MEMIF_ARGS, EAL ${EAL_ARGS[*]}"
   echo "traffic: UDP ${SIZE}B+FCS, $FLOWS flows, reflect=$REFLECT, ${DURATION}s per rate"
   echo "columns: gen_tx = client pkts sent/s, gen_back = client pkts that made the full round trip/s,"

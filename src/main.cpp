@@ -290,6 +290,7 @@ int main(int argc, char *argv[]) {
     snprintf(name, sizeof(name), "sess_%u", i);
     if (!w->sessions.init(name, per_worker, g_dp.socket_id, 1))
       return fail("Failed to create session table");
+    w->sessions.bind_accounting(w->rs_stats, &g_dp.limits);
     snprintf(name, sizeof(name), "redirect_%u", i);
     w->redirect_ring = rte_ring_create(name, REDIRECT_RING_SIZE,
                                        g_dp.socket_id, RING_F_SC_DEQ);

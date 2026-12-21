@@ -24,3 +24,7 @@ L4T_NO_HUGE=1 L4T_DATAPLANE=pipeline unshare -Urn python3 tests/functional/run_t
 ```
 
 无大页模式使用 1024 帧的 AF_PACKET ring，发送大批量报文时每 128 帧收取一次回包，保留原始总量与断言。这个模式用于验证转发功能。测量吞吐请使用独立的 memif 或物理网卡压测。
+
+## 调度回归
+
+在现有运行命令末尾加 `-k schedule_` 筛选调度用例。分别在 RTC 和 pipeline 下检查策略分布、多核上限、名额回收、失败回滚、亲和与回切、热添加与慢启动、删除后端后的存量会话。

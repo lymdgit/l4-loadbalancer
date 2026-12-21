@@ -108,3 +108,16 @@ NO_HUGE=1 GEN_LCORES=3-5 MEMIF_RSIZE=14 PIPELINE_RING_SIZE=16384 \
 ```
 
 每档保存原始 before、after、delta 和发包器数据。先对照发包器的 tx、tx_fail、reflect_fail、to_client，再分析 LB 丢包来源。无大页模式设置 --no-shconf，不验证 EAL 多进程共享。
+
+## 调度策略对比
+
+memif 脚本支持 `SCHEDULER`，默认 maglev。保持核、队列和流量参数一致，每次只运行一个策略。例如在空闲的隔离环境执行
+
+```bash
+for policy in weighted_p2c wlc maglev; do
+  NO_HUGE=1 GEN_LCORES=3-5 MEMIF_RSIZE=14 PIPELINE_RING_SIZE=16384 \
+    RATES=200000 DURATION=15 SCHEDULER=$policy bash tests/perf/memif_bench.sh || exit 1
+done
+```
+
+对比 summary、发包器往返计数和 after 文件的每后端 active。默认 10000 条 UDP 流主要覆盖稳定转发，不能据此推断新建连接峰值。

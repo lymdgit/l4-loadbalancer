@@ -133,21 +133,29 @@ SnapshotManager::DesiredRs *SnapshotManager::find_rs(uint32_t rs_id,
 
 std::string SnapshotManager::set_weight(uint32_t rs_id, uint32_t weight) {
   std::lock_guard<std::mutex> lock(mu_);
-  auto *r = find_rs(rs_id);
+  uint16_t svc = 0;
+  auto *r = find_rs(rs_id, &svc);
   if (!r)
     return "no such rs " + std::to_string(rs_id);
   if (weight > 65535)
     return "weight must be 0-65535";
+  const bool was_ready = r->ready();
   r->conf.weight = weight;
+  if (!was_ready)
+    r->begin_ramp(services_[svc].conf.slow_start);
   return "";
 }
 
 std::string SnapshotManager::set_enabled(uint32_t rs_id, bool enabled) {
   std::lock_guard<std::mutex> lock(mu_);
-  auto *r = find_rs(rs_id);
+  uint16_t svc = 0;
+  auto *r = find_rs(rs_id, &svc);
   if (!r)
     return "no such rs " + std::to_string(rs_id);
+  const bool was_ready = r->ready();
   r->enabled = enabled;
+  if (!was_ready)
+    r->begin_ramp(services_[svc].conf.slow_start);
   return "";
 }
 
@@ -169,6 +177,7 @@ std::string SnapshotManager::add_rs(uint32_t svc_idx, const RsConf &rs,
   DesiredRs r;
   r.id = next_rs_id_++;
   r.conf = rs;
+  r.begin_ramp(svc.conf.slow_start);
   svc.rs.push_back(r);
   new_id = r.id;
   return "";
@@ -187,8 +196,36 @@ std::string SnapshotManager::del_rs(uint32_t rs_id) {
 
 void SnapshotManager::set_health(uint32_t rs_id, bool healthy) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (auto *r = find_rs(rs_id))
+  uint16_t svc = 0;
+  if (auto *r = find_rs(rs_id, &svc)) {
+    const bool was_ready = r->ready();
     r->healthy = healthy;
+    if (!was_ready)
+      r->begin_ramp(services_[svc].conf.slow_start);
+  }
+}
+
+bool SnapshotManager::advance_ramps(Clock::time_point now) {
+  std::lock_guard<std::mutex> lock(mu_);
+  bool changed = false;
+  for (auto &svc : services_) {
+    const uint32_t seconds = svc.conf.slow_start;
+    if (!seconds)
+      continue;
+    for (auto &r : svc.rs) {
+      if (!r.ready() || r.percent == 100 || now <= r.ramp_start)
+        continue;
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          now - r.ramp_start).count();
+      const uint32_t percent = ms >= seconds * 1000LL ? 100 :
+          1 + static_cast<uint32_t>(ms * 99 / (seconds * 1000LL));
+      if (percent > r.percent) {
+        r.percent = percent;
+        changed = true;
+      }
+    }
+  }
+  return changed;
 }
 
 Snapshot *SnapshotManager::build() const {
@@ -214,7 +251,8 @@ Snapshot *SnapshotManager::build() const {
     svc.port_be = htons(ds.conf.port);
     svc.proto = ds.conf.proto;
 
-    std::vector<SchedBackend> backends;
+    svc.max_connections = ds.conf.max_connections;
+    std::vector<SchedBackend> backends, backups;
     for (const auto &dr : ds.rs) {
       RsState rs;
       rs.id = dr.id;
@@ -224,16 +262,22 @@ Snapshot *SnapshotManager::build() const {
       rs.port_be = htons(dr.conf.port);
       rs.mac = dr.conf.mac;
       rs.weight = dr.conf.weight;
+      rs.max_connections = dr.conf.max_connections;
+      rs.backup = dr.conf.backup;
       rs.enabled = dr.enabled;
       rs.healthy = dr.healthy;
       snap->rs_pool.push_back(rs);
       RsState *p = &snap->rs_pool.back();
       svc.rs.push_back(p);
       snap->rs_by_id[rs.id] = p;
-      backends.push_back(
-          {rs.ip, rs.port, rs.schedulable() ? rs.weight : 0u});
+      const uint32_t weight = rs.schedulable() ? rs.weight * dr.percent : 0;
+      SchedBackend b{rs.ip, rs.port, weight, rs.id, rs.max_connections};
+      backends.push_back(b);
+      backups.push_back(b);
+      (rs.backup ? backends : backups).back().weight = 0;
     }
-    svc.sched.build(ds.conf.sched, backends);
+    svc.sched.build(ds.conf.sched, backends, ds.conf.hash_key);
+    svc.standby.build(ds.conf.sched, backups, ds.conf.hash_key);
     snap->services.push_back(std::move(svc));
   }
   snap->index();
@@ -286,12 +330,19 @@ std::string SnapshotManager::describe() const {
     os << "service " << i << " " << ds.conf.name << " "
        << ip_to_string(ds.conf.vip) << ":" << ds.conf.port << "/"
        << (ds.conf.proto == 17 ? "udp" : "tcp") << " sched "
-       << (ds.conf.sched == SchedulerType::MAGLEV ? "maglev" : "wrr") << "\n";
+       << sched_name(ds.conf.sched);
+    if (ds.conf.sched == SchedulerType::MAGLEV)
+      os << " hash_key " << hash_key_name(ds.conf.hash_key);
+    os << " max_connections " << ds.conf.max_connections
+       << " slow_start " << ds.conf.slow_start << "\n";
     for (const auto &r : ds.rs) {
       os << "  rs " << r.id << " " << ip_to_string(r.conf.ip) << ":"
          << r.conf.port << " weight " << r.conf.weight << " "
          << (r.enabled ? "enabled" : "disabled") << " "
-         << (r.healthy ? "up" : "down") << "\n";
+         << (r.healthy ? "up" : "down")
+         << (r.conf.backup ? " backup" : " primary")
+         << " max_connections " << r.conf.max_connections
+         << " effective_pct " << (r.ready() ? r.percent : 0) << "\n";
     }
   }
   os << "remaining_rs_ids " << (kMaxRsId + 1 - next_rs_id_) << "\n";

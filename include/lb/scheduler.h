@@ -1,24 +1,10 @@
-/**
- * @file scheduler.h
- * @brief 后端调度：加权轮询（WRR）与 Maglev 一致性哈希
- *
- * 调度器在控制面构建（每次配置或 RS 状态变化时重建），构建后只读，
- * 多个 worker 并发查询无需加锁：
- * - WRR：预先展开成长度为总权重的平滑序列，每个 worker 有自己的游标，
- *   选择是 O(1)
- * - Maglev：构建 M（素数）个槽位的查找表，按五元组哈希取槽，O(1)；
- *   RS 增减时只有约 1/N 的槽位改变，多台 LB 用同样的输入会得到同样的表，
- *   ECMP 场景下无需同步会话也能把同一连接调度到同一 RS
- *
- * 只把 UP 且权重 > 0 的 RS 放进调度表；没有可用 RS 时 pick() 返回 -1。
- *
- * @author L4 Load Balancer Project
- */
-
+// Immutable selection data built on the control plane. Each worker owns
+// its cursor and random stream. Candidate indices always refer to Service::rs.
 #ifndef L4LB_LB_SCHEDULER_H
 #define L4LB_LB_SCHEDULER_H
 
 #include "common/config.h"
+#include "lb/admission.h"
 #include "common/types.h"
 #include <array>
 #include <cstdint>
@@ -33,6 +19,8 @@ struct SchedBackend {
   IPv4Addr ip;
   uint16_t port;
   uint32_t weight; ///< 0 表示不参与调度
+  uint32_t id = 0;
+  uint32_t limit = 0;
 };
 
 class Scheduler {
@@ -43,17 +31,24 @@ public:
   Scheduler() = default;
 
   /// 构建调度表；backends 中 weight == 0 的不参与调度
-  void build(SchedulerType type, const std::vector<SchedBackend> &backends);
+  void build(SchedulerType type, const std::vector<SchedBackend> &backends,
+             HashKey key = HashKey::FIVE_TUPLE);
 
   /**
    * @brief 为新连接选择后端
    * @param worker 调用方 worker 下标（WRR 游标是 per-worker 的）
    * @return backends 中的下标，-1 表示没有可用后端
    */
-  int pick(const FiveTuple &tuple, unsigned worker) const;
+  int pick(const FiveTuple &tuple, unsigned worker,
+           const RsCounters *load = nullptr) const;
+
+  // Reserve the selected backend's quota. A successful reservation must be
+  // released on creation failure or when the corresponding session is removed.
+  int admit(const FiveTuple &tuple, unsigned worker, const RsCounters *load,
+            Admission &limits) const;
 
   SchedulerType type() const { return type_; }
-  bool empty() const { return table_.empty(); }
+  bool empty() const { return eligible_.empty(); }
 
   /// 每个后端在调度表中占的槽位数（测试/展示用）
   std::vector<uint32_t> distribution(size_t n_backends) const;
@@ -62,12 +57,17 @@ private:
   void build_wrr(const std::vector<SchedBackend> &b);
   void build_maglev(const std::vector<SchedBackend> &b);
 
+  HashKey key_ = HashKey::FIVE_TUPLE;
+  std::vector<SchedBackend> nodes_;
+  std::vector<uint16_t> eligible_;
+  std::vector<uint64_t> prefix_;
+  bool limited_ = false;
   SchedulerType type_ = SchedulerType::WRR;
   std::vector<uint16_t> table_; ///< WRR 序列 / Maglev 查找表，元素为后端下标
 
   /// per-worker WRR 游标；pick() 是 const，游标只由对应 worker 修改
   struct alignas(64) Cursor {
-    uint32_t v;
+    uint32_t v, rng;
   };
   mutable std::array<Cursor, RTE_MAX_LCORE> cursor_{};
 };

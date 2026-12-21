@@ -116,4 +116,25 @@ TEST(rejects_bad_input) {
   Logger::instance().set_level(LogLevel::INFO);
 }
 
+TEST(scheduling_options) {
+  const std::string prefix = "[service.a]\nvip=10.0.0.1\nport=80\n"
+                             "server1=10.0.0.2:80:5\n";
+  CHECK(load(prefix + "scheduler=weighted_p2c\nload_metric=active_connections\n"
+                      "server1_backup=yes\nserver1_max_connections=23\n"
+                      "max_connections=99\nslow_start=3\n"));
+  auto svc = Config::instance().lb().services[0];
+  CHECK(svc.sched == SchedulerType::WEIGHTED_P2C);
+  CHECK_EQ(svc.max_connections, 99u);
+  CHECK_EQ(svc.rs[0].max_connections, 23u);
+  CHECK(svc.rs[0].backup);
+  CHECK(load(prefix + "scheduler=sh\n"));
+  CHECK(Config::instance().lb().services[0].hash_key == HashKey::SRC_IP);
+  for (auto opt : {"server2_backup=true", "scheduler=lc\nslow_start=10",
+                   "max_connections=-1", "server1_max_connections=4294967296",
+                   "scheduler=wlc\nload_metric=unknown", "server1_backup=oops",
+                   "scheduler=lc\nhash_key=src_ip", "scheduler=maglev\nhash_key=x",
+                   "rs1=10.0.0.3:80", "server2=10.0.0.2:80", "max_conections=4"})
+    CHECK(!load(prefix + opt + "\n"));
+}
+
 int main() { return ut::run_all(); }

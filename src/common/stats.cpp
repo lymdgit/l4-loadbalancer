@@ -25,6 +25,8 @@ const char *stat_name(Stat id) {
       "drop_not_local",
       "drop_no_service",
       "drop_no_session",
+      "drop_svc_limit",
+      "drop_rs_limit",
       "drop_no_rs",
       "drop_rs_down",
       "drop_table_full",
@@ -58,6 +60,7 @@ const char *stat_name(Stat id) {
       "hc_no_neigh",
       "hc_no_buffer",
       "hc_publish_retry",
+      "backup_new",
   };
   return id < ST_COUNT ? names[id] : "?";
 }

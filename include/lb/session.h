@@ -2,7 +2,7 @@
  * @file session.h
  * @brief per-worker 会话表：rte_hash 索引 + 预分配会话数组 + 时间轮
  *
- * 每个 worker 一张表，只由所属 worker 访问，没有锁、没有原子操作、
+ * 每个 worker 独占会话表，活跃计数由所属核更新。仅硬限额需要跨核原子预留。
  * 热路径上没有 malloc：
  * - 一个会话在 hash 里有两个 key：客户端方向五元组（Client -> VIP）和
  *   FULLNAT 回程五元组（RS -> LIP），都指向同一个会话下标
@@ -20,6 +20,7 @@
 #define L4LB_LB_SESSION_H
 
 #include "common/types.h"
+#include "lb/admission.h"
 #include "lb/tcp_state.h"
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,8 @@ namespace l4lb {
 
 /// 会话标志
 enum SessionFlag : uint8_t {
+  SF_SVC_LIMIT = 0x04,
+  SF_RS_LIMIT = 0x08,
   SF_TOA_PENDING = 0x01, ///< 还需要在客户端方向的包里插入 TOA
   SF_FULLNAT = 0x02,     ///< 有回程 key（FULLNAT）
 };
@@ -83,6 +86,28 @@ public:
             uint64_t now_tick);
   void destroy();
 
+  // Bind stable counters once, independent of the lifetime of any snapshot.
+  void bind_accounting(RsCounters *stats, Admission *limits) {
+    stats_ = stats;
+    limits_ = limits;
+  }
+
+  // Called exactly once on successful admission. Keep service counts even
+  // after an RS disappears from a new configuration snapshot.
+  void account(Session &s, uint16_t service, uint32_t backend) {
+    s.svc_idx = service;
+    s.rs_id = backend;
+    auto &active = stats_[backend].active;
+    active.store(active.load(std::memory_order_relaxed) + 1,
+                 std::memory_order_relaxed);
+    auto &count = service_active_[service];
+    count.store(count.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+  }
+  uint32_t service_active(uint16_t service) const {
+    return service_active_[service].load(std::memory_order_relaxed);
+  }
+
   /// 按任一方向的五元组查找
   Session *lookup(const FiveTuple &key) const;
 
@@ -131,6 +156,9 @@ private:
   void pending_push(uint32_t idx);
   uint32_t pending_pop();
 
+  RsCounters *stats_ = nullptr;
+  Admission *limits_ = nullptr;
+  std::array<std::atomic<uint32_t>, kMaxServices> service_active_{};
   struct rte_hash *hash_ = nullptr;
   Session *sessions_ = nullptr;
   uint32_t *free_stack_ = nullptr;

@@ -121,6 +121,7 @@ struct Dataplane {
   Route route;
   NeighTable neigh;
   SnapshotManager snapshots;
+  Admission limits;
   struct rte_rcu_qsbr *qsbr = nullptr;
   struct rte_ring *master_ring = nullptr; ///< worker -> master（MP/SC）
   struct rte_ring *health_ring = nullptr; ///< master -> 控制线程（SP/SC）
@@ -159,6 +160,7 @@ StatsTotal stats_total();
 
 /// 一个 RS 在所有 worker 上的计数之和
 struct RsTotal {
+  uint64_t active = 0;
   uint64_t conns = 0, pkts_in = 0, bytes_in = 0, pkts_out = 0, bytes_out = 0;
 };
 RsTotal rs_total(uint32_t rs_id);

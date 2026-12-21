@@ -24,6 +24,7 @@
 #include "common/types.h"
 #include "lb/scheduler.h"
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,6 +42,8 @@ struct RsState {
   Port port_be;     ///< 网络字节序
   uint16_t port;    ///< 主机字节序
   MacAddr mac;      ///< 静态 MAC，全 0 表示走邻居表
+  uint32_t max_connections;
+  bool backup;
   uint32_t weight;  ///< 0：不接新连接，已有连接继续（drain）
   bool enabled;     ///< 管理状态；false 时已有连接也会被断开
   bool healthy;     ///< 健康检查结果
@@ -60,7 +63,8 @@ struct Service {
   uint16_t port;
   uint8_t proto;
   std::vector<RsState *> rs; ///< 指向 Snapshot::rs_pool
-  Scheduler sched;
+  Scheduler sched, standby;
+  uint32_t max_connections = 0;
 };
 
 /// 不可变的配置快照
@@ -127,6 +131,8 @@ public:
   std::string add_rs(uint32_t svc_idx, const RsConf &rs, uint32_t &new_id);
   std::string del_rs(uint32_t rs_id);
   void set_health(uint32_t rs_id, bool healthy);
+  using Clock = std::chrono::steady_clock;
+  bool advance_ramps(Clock::time_point now);
 
   /// 用期望状态构建新快照并替换；等待所有 worker 离开旧快照后释放旧快照
   void publish();
@@ -157,6 +163,15 @@ private:
     RsConf conf;
     bool enabled = true;
     bool healthy = true;
+    Clock::time_point ramp_start{};
+    uint32_t percent = 100;
+    bool ready() const { return healthy && enabled && conf.weight; }
+    void begin_ramp(uint32_t seconds) {
+      if (seconds && ready()) {
+        ramp_start = Clock::now();
+        percent = 1;
+      }
+    }
   };
   struct DesiredService {
     ServiceConf conf; ///< conf.rs 不使用，RS 列表在 rs 中

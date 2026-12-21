@@ -123,7 +123,34 @@ void drain_master_events(WorkerCtx &master) {
   master.stats.add(ST_MASTER_BUDGET_HIT);
 }
 
+// Only dynamic schedulers need a cross-worker load estimate. Keep the
+// current worker's contribution live to avoid herding between refreshes.
+void refresh_load(const Snapshot &snap) {
+  if (g_dp.num_workers < 2)
+    return;
+  std::array<uint32_t, RTE_MAX_LCORE> sampled;
+  for (const auto &svc : snap.services) {
+    if (!uses_load(svc.sched.type()))
+      continue;
+    for (const auto *rs : svc.rs) {
+      uint32_t total = 0;
+      for (unsigned i = 0; i < g_dp.num_workers; ++i) {
+        sampled[i] = g_dp.workers[i]->rs_stats[rs->id].active.load(
+            std::memory_order_relaxed);
+        total += sampled[i];
+      }
+      for (unsigned i = 0; i < g_dp.num_workers; ++i) {
+        auto &other = g_dp.workers[i]->rs_stats[rs->id].remote;
+        const auto value = total - sampled[i];
+        if (other.load(std::memory_order_relaxed) != value)
+          other.store(value, std::memory_order_relaxed);
+      }
+    }
+  }
+}
+
 struct MasterTimers {
+  uint64_t load_ms = 0;
   uint64_t hc_ms = 0, neigh_ms = 0, garp_ms = 0, stats_ms = 0, nic_ms = 0;
   int garp_count = 0;
 };
@@ -137,6 +164,10 @@ void master_periodic(WorkerCtx &master, const Snapshot &snap,
     send_garp(master, snap);
     t.garp_ms = now;
     ++t.garp_count;
+  }
+  if (now - t.load_ms >= 50) {
+    refresh_load(snap);
+    t.load_ms = now;
   }
   if (now - t.hc_ms >= 100) {
     g_hc.tick(master, snap, now);

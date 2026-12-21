@@ -59,7 +59,7 @@ const char *kHelp =
     "  services                       services and real servers\n"
     "  weight <rs_id> <weight>        0 = drain (no new connections)\n"
     "  enable <rs_id> | disable <rs_id>\n"
-    "  add <service_idx> <ip:port[:weight]>\n"
+    "  add <service_idx> <ip:port[:weight]> [backup] [max_connections=N]\n"
     "  del <rs_id>\n"
     "  log <debug|info|warn|error>\n"
     "  quit                           stop l4lb\n";
@@ -97,10 +97,22 @@ std::string ControlServer::execute(const std::string &line) {
   } else if ((cmd == "enable" || cmd == "disable") && a.size() == 2 &&
              parse_u32(a[1], id)) {
     err = mgr.set_enabled(id, cmd == "enable");
-  } else if (cmd == "add" && a.size() == 3 && parse_u32(a[1], id)) {
+  } else if (cmd == "add" && a.size() >= 3 && a.size() <= 5 && parse_u32(a[1], id)) {
     RsConf rs;
     if (!parse_rs_spec(a[2], rs))
       return "error: expected ip:port[:weight]\n";
+    bool has_limit = false;
+    for (size_t i = 3; i < a.size(); ++i) {
+      const std::string prefix = "max_connections=";
+      if (a[i] == "backup" && !rs.backup)
+        rs.backup = true;
+      else if (!has_limit && a[i].rfind(prefix, 0) == 0 &&
+               parse_u32(a[i].substr(prefix.size()), rs.max_connections) &&
+               rs.max_connections <= (1u << 26))
+        has_limit = true;
+      else
+        return "error: invalid backend option\n";
+    }
     uint32_t new_id = 0;
     err = mgr.add_rs(id, rs, new_id);
     if (err.empty()) {
@@ -128,7 +140,10 @@ bool ControlServer::start(const std::string &path) {
   stop_.store(false);
   if (!path.empty() && !listen_on(path))
     return false;
-  if (g_dp.cfg.health.enabled) {
+  bool need_publisher = g_dp.cfg.health.enabled;
+  for (const auto &svc : g_dp.cfg.services)
+    need_publisher |= svc.slow_start != 0;
+  if (need_publisher) {
     if (rte_thread_create_control(&health_thread_, "l4lb-health", health_main,
                                   this) != 0) {
       stop();
@@ -141,8 +156,15 @@ bool ControlServer::start(const std::string &path) {
 
 uint32_t ControlServer::health_main(void *self) {
   auto &ctl = *static_cast<ControlServer *>(self);
+  auto next = SnapshotManager::Clock::now();
   while (!ctl.stop_.load()) {
     ctl.drain_health();
+    const auto now = SnapshotManager::Clock::now();
+    if (now >= next) {
+      if (g_dp.snapshots.advance_ramps(now))
+        g_dp.snapshots.publish();
+      next = now + std::chrono::milliseconds(250);
+    }
     poll(nullptr, 0, 20);
   }
   return 0;

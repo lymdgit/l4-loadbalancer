@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <vector>
+#include <memory>
 
 using namespace l4lb;
 
@@ -120,6 +121,31 @@ TEST(remove_while_pending) {
   CHECK_EQ(t.active(), 0u);
   CHECK_EQ(t.expire(4), 0u);
   CHECK(t.create(cli(1), nullptr, 4, 1));
+}
+
+TEST(accounting_on_remove_and_expiry) {
+  SessionTable table;
+  CHECK(table.init("ut_load", 1024, SOCKET_ID_ANY, 1));
+  auto limits = std::make_unique<Admission>();
+  RsCounters local[2];
+  table.bind_accounting(local, limits.get());
+  for (unsigned i = 1; i <= 2; ++i) {
+    CHECK(limits->service[0].acquire(1));
+    CHECK(limits->backend[1].acquire(1));
+    auto *s = table.create(cli(i), nullptr, 1, 1);
+    CHECK(s);
+    table.account(*s, 0, 1);
+    s->flags |= SF_SVC_LIMIT | SF_RS_LIMIT;
+    CHECK_EQ(table.service_active(0), 1u);
+    if (i == 1)
+      table.remove(s);
+    else
+      CHECK_EQ(table.expire(4), 1u);
+    CHECK_EQ(table.service_active(0), 0u);
+    CHECK_EQ(local[1].active.load(), 0u);
+    CHECK_EQ(limits->service[0].used.load(), 0u);
+    CHECK_EQ(limits->backend[1].used.load(), 0u);
+  }
 }
 
 int main(int argc, char **argv) { return run_with_eal(argc, argv); }

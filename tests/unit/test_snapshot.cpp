@@ -69,4 +69,38 @@ TEST(dr_and_service_bounds) {
   mgr.destroy();
 }
 
+TEST(slow_start_recovery) {
+  LbConfig cfg;
+  cfg.services.resize(1);
+  auto &svc = cfg.services[0];
+  svc.vip = 1;
+  svc.port = 80;
+  svc.slow_start = 10;
+  svc.rs = {{2, 80}, {3, 80}};
+  SnapshotManager mgr;
+  CHECK(mgr.init(cfg, nullptr));
+  mgr.set_health(2, false);
+  mgr.set_health(2, true);
+  mgr.publish();
+  auto start = SnapshotManager::Clock::now();
+  auto distribution = [&] { return mgr.current()->services[0].sched.distribution(2); };
+  auto a = distribution();
+  CHECK_EQ(a[0], 100u);
+  CHECK_EQ(a[1], 1u);
+  CHECK(mgr.advance_ramps(start + std::chrono::seconds(5)));
+  mgr.publish();
+  auto b = distribution();
+  CHECK(b[1] < b[0] && b[1] * 3 > b[0]);
+  CHECK(mgr.advance_ramps(start + std::chrono::seconds(11)));
+  mgr.publish();
+  auto c = distribution();
+  CHECK_EQ(c[0], c[1]);
+  CHECK(!mgr.advance_ramps(start + std::chrono::seconds(20)));
+  CHECK(mgr.set_weight(2, 0).empty());
+  CHECK(mgr.set_weight(2, 1).empty());
+  mgr.publish();
+  CHECK(distribution() == a);
+  mgr.destroy();
+}
+
 int main() { return ut::run_all(); }

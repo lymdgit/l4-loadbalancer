@@ -137,6 +137,18 @@ void SessionTable::remove(Session *s) {
   if (s->flags & SF_FULLNAT)
     rte_hash_del_key(hash_, &s->server);
   wheel_unlink(idx);
+  if (stats_ && s->rs_id) {
+    auto &active = stats_[s->rs_id].active;
+    active.store(active.load(std::memory_order_relaxed) - 1,
+                 std::memory_order_relaxed);
+    auto &count = service_active_[s->svc_idx];
+    count.store(count.load(std::memory_order_relaxed) - 1,
+                std::memory_order_relaxed);
+    if (s->flags & SF_RS_LIMIT)
+      limits_->backend[s->rs_id].release();
+    if (s->flags & SF_SVC_LIMIT)
+      limits_->service[s->svc_idx].release();
+  }
   s->wheel_prev = kFree;
   free_stack_[free_top_++] = idx;
 }

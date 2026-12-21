@@ -529,7 +529,8 @@ def clean_shutdown():
 
 def _register_feature_tests():
     import test_features
-    for fn in test_features.ALL:
+    import test_scheduling
+    for fn in test_features.ALL + test_scheduling.ALL:
         def wrapper(fn=fn):
             fn(BIN)
         wrapper.__name__ = fn.__name__

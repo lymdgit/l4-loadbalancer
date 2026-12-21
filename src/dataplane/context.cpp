@@ -43,6 +43,7 @@ RsTotal rs_total(uint32_t rs_id) {
     if (!w || !w->rs_stats)
       continue;
     const RsCounters &c = w->rs_stats[rs_id];
+    t.active += c.active.load(std::memory_order_relaxed);
     t.conns += stat_get(c.conns);
     t.pkts_in += stat_get(c.pkts_in);
     t.bytes_in += stat_get(c.bytes_in);
