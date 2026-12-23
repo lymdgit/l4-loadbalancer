@@ -1,8 +1,3 @@
-/**
- * @file scheduler.cpp
- * @brief WRR 与 Maglev 调度实现
- */
-
 #include "lb/scheduler.h"
 
 #include <algorithm>
@@ -13,35 +8,159 @@
 
 namespace l4lb {
 
-void Scheduler::build(SchedulerType type,
-                      const std::vector<SchedBackend> &backends) {
-  type_ = type;
-  table_.clear();
-  bool any = false;
-  for (const auto &b : backends)
-    any |= b.weight > 0;
-  if (!any)
-    return;
-  if (type == SchedulerType::MAGLEV)
-    build_maglev(backends);
-  else
-    build_wrr(backends);
-  // 各 worker 从序列的不同位置开始，避免同时启动时都打到同一个 RS
-  for (size_t i = 0; i < cursor_.size(); ++i)
-    cursor_[i].v = static_cast<uint32_t>(i * 7919u);
+namespace {
+using T = SchedulerType;
+
+// Per-worker xorshift32, used only for sampling and tie breaking.
+uint32_t draw(uint32_t &state) {
+  state ^= state << 13;
+  state ^= state >> 17;
+  state ^= state << 5;
+  return state;
 }
 
-int Scheduler::pick(const FiveTuple &tuple, unsigned worker) const {
-  if (table_.empty())
-    return -1;
-  if (type_ == SchedulerType::MAGLEV) {
-    uint32_t w[3];
-    tuple.words(w);
-    uint32_t h = rte_jhash_3words(w[0], w[1], w[2], 0x9e3779b9);
-    return table_[h % table_.size()];
+uint32_t flow_hash(const FiveTuple &tuple, HashKey key) {
+  uint32_t w[3];
+  tuple.words(w);
+  switch (key) {
+  case HashKey::SRC_IP:
+    return rte_jhash_1word(w[0], 0x9e3779b9);
+  case HashKey::SRC_IP_PORT:
+    return rte_jhash_2words(w[0], tuple.src_port, 0x9e3779b9);
+  case HashKey::SRC_DST_IP:
+    return rte_jhash_2words(w[0], w[1], 0x9e3779b9);
+  default:
+    return rte_jhash_3words(w[0], w[1], w[2], 0x9e3779b9);
   }
-  uint32_t &c = cursor_[worker % cursor_.size()].v;
-  return table_[c++ % table_.size()];
+}
+} // namespace
+
+void Scheduler::build(T type, const std::vector<SchedBackend> &backends,
+                      HashKey key) {
+  type_ = type;
+  key_ = key;
+  nodes_ = backends;
+  table_.clear();
+  eligible_.clear();
+  prefix_.clear();
+  limited_ = false;
+  uint64_t total = 0;
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    const auto &b = nodes_[i];
+    if (!b.weight)
+      continue;
+    limited_ |= b.limit != 0;
+    eligible_.push_back(static_cast<uint16_t>(i));
+    total += b.weight;
+    prefix_.push_back(total);
+  }
+  if (empty())
+    return;
+  if (type == T::MAGLEV)
+    build_maglev(nodes_);
+  else if (type == T::WRR)
+    build_wrr(nodes_);
+  for (size_t i = 0; i < cursor_.size(); ++i) {
+    uint32_t seed = uint32_t((i + 1) * 0x9e3779b9u) ^ nodes_[eligible_[0]].id;
+    cursor_[i] = {uint32_t(i * 7919u), seed ? seed : 1u};
+  }
+}
+
+int Scheduler::pick(const FiveTuple &tuple, unsigned worker,
+                    const RsCounters *load) const {
+  const size_t n = eligible_.size();
+  if (!n)
+    return -1;
+  if (n == 1 || type_ == T::FAILOVER)
+    return eligible_.front();
+  auto &cur = cursor_[worker % cursor_.size()];
+  if (type_ == T::MAGLEV)
+    return table_[flow_hash(tuple, key_) % table_.size()];
+  if (type_ == T::WRR)
+    return table_[cur.v++ % table_.size()];
+
+  auto active = [&](uint16_t idx) -> uint64_t {
+    if (!load)
+      return 0;
+    const auto &c = load[nodes_[idx].id];
+    return uint64_t(c.active.load(std::memory_order_relaxed)) +
+           c.remote.load(std::memory_order_relaxed);
+  };
+  auto better = [&](uint16_t a, uint16_t b) {
+    uint64_t x = active(a), y = active(b);
+    if (type_ == T::LC || type_ == T::P2C)
+      return x < y;
+    if (type_ == T::NQ && (!x || !y))
+      return x < y;
+    if (type_ == T::SED || type_ == T::NQ) {
+      ++x;
+      ++y;
+    }
+    return x * nodes_[b].weight < y * nodes_[a].weight;
+  };
+  if (type_ == T::LC || type_ == T::WLC || type_ == T::SED || type_ == T::NQ) {
+    // Exact minimum for the current sampled loads. At most 256 candidates.
+    size_t pos = cur.v++ % n;
+    uint16_t best = eligible_[pos];
+    for (size_t j = 1; j < n; ++j) {
+      if (++pos == n)
+        pos = 0;
+      if (better(eligible_[pos], best))
+        best = eligible_[pos];
+    }
+    return best;
+  }
+
+  // Sample without replacement. Remove the first candidate's interval
+  // from the second draw, even for extremely skewed weight ratios.
+  auto sample = [&](uint64_t range) {
+    return (uint64_t(draw(cur.rng)) * range) >> 32;
+  };
+  size_t a, b;
+  if (type_ == T::WEIGHTED_RANDOM || type_ == T::WEIGHTED_P2C) {
+    auto locate = [&](uint64_t r) {
+      return std::upper_bound(prefix_.begin(), prefix_.end(), r) - prefix_.begin();
+    };
+    a = locate(sample(prefix_.back()));
+    if (type_ == T::WEIGHTED_RANDOM)
+      return eligible_[a];
+    const auto width = nodes_[eligible_[a]].weight;
+    auto r = sample(prefix_.back() - width);
+    b = locate(r < prefix_[a] - width ? r : r + width);
+  } else {
+    a = sample(n);
+    if (type_ == T::RANDOM)
+      return eligible_[a];
+    b = sample(n - 1);
+    if (b >= a)
+      ++b;
+  }
+  return better(eligible_[b], eligible_[a]) ? eligible_[b] : eligible_[a];
+}
+
+int Scheduler::admit(const FiveTuple &tuple, unsigned worker,
+                     const RsCounters *load, Admission &limits) const {
+  const int first = pick(tuple, worker, load);
+  if (first < 0 || !limited_)
+    return first;
+  auto reserve = [&](int i) {
+    const auto &b = nodes_[i];
+    return !b.limit || limits.backend[b.id].acquire(b.limit);
+  };
+  if (reserve(first))
+    return first;
+  // Saturation is exceptional. Try each remaining candidate at most once,
+  // preserving configured failover order and deterministic Maglev spillover.
+  const auto n = eligible_.size();
+  size_t pos = type_ == T::FAILOVER ? 0 : flow_hash(tuple, key_) % n;
+  for (size_t i = 0; i < n; ++i) {
+    int idx = eligible_[pos];
+    if (idx != first && reserve(idx))
+      return idx;
+    if (++pos == n)
+      pos = 0;
+  }
+  return -1;
 }
 
 std::vector<uint32_t> Scheduler::distribution(size_t n_backends) const {

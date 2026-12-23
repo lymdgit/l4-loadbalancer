@@ -1,0 +1,157 @@
+Release LTO
+1/10 Testing: test_config
+5 cases, 0 failed
+2/10 Testing: test_dispatch
+4 cases, 0 failed
+3/10 Testing: test_http_bench
+2 cases, 0 failed
+4/10 Testing: test_logger
+6 cases, 0 failed
+5/10 Testing: test_rewrite
+10 cases, 0 failed
+6/10 Testing: test_scheduler
+12 cases, 0 failed
+7/10 Testing: test_session
+9 cases, 0 failed
+8/10 Testing: test_snapshot
+4 cases, 0 failed
+9/10 Testing: test_steering
+4 cases, 0 failed
+10/10 Testing: test_tcp_state
+5 cases, 0 failed
+Debug ASan UBSan
+test_config
+5 cases, 0 failed
+test_dispatch
+4 cases, 0 failed
+test_http_bench
+2 cases, 0 failed
+test_logger
+6 cases, 0 failed
+test_rewrite
+10 cases, 0 failed
+test_scheduler
+12 cases, 0 failed
+test_session
+9 cases, 0 failed
+test_snapshot
+4 cases, 0 failed
+test_steering
+4 cases, 0 failed
+test_tcp_state
+5 cases, 0 failed
+Config checks
+PASS config/bench.conf
+PASS config/bench_dr.conf
+PASS config/lb.conf
+PASS config/lb_dr.conf
+PASS config/lb_scheduling.conf
+net_af_packet rtc
+PASS  nat_basic_roundtrip                          2.0s
+PASS  dr_basic                                     1.8s
+PASS  arp_and_icmp                                 2.3s
+PASS  malformed_dropped                            1.9s
+PASS  ethernet_padding_ignored                     1.6s
+PASS  service_port_filter                          1.9s
+PASS  failed_forward_does_not_leak_session         1.6s
+PASS  reverse_table_recycled                      14.8s
+PASS  reverse_table_capacity_cycles               29.9s
+PASS  multicore_concurrent_sessions               12.1s
+PASS  too_many_lcores_rejected                     1.1s
+PASS  pipeline_dispatch                            2.8s
+PASS  pipeline_needs_two_lcores                    1.0s
+PASS  packet_counters                              2.3s
+PASS  packet_counters_dr                           1.7s
+PASS  checksum_integrity                           2.1s
+PASS  control_boundaries                           1.5s
+PASS  control_deadline                             2.6s
+PASS  control_bind_failure                         1.0s
+PASS  health_without_socket                        5.2s
+PASS  probe_port_exhaustion                        3.6s
+PASS  clean_shutdown                               2.2s
+PASS  tcp_state_machine                            2.7s
+PASS  local_ips_and_services                       2.7s
+PASS  toa_and_timestamp                            2.7s
+PASS  icmp_errors                                  3.4s
+PASS  neighbor_resolution                          4.5s
+PASS  gateway_routing                              4.6s
+PASS  health_check                                10.2s
+PASS  control_plane                                5.8s
+PASS  log_file                                     3.3s
+PASS  schedule_weighted_load                       2.1s
+PASS  schedule_multicore_caps                      2.3s
+PASS  schedule_quota_recycle                       3.9s
+PASS  schedule_failed_creation                     1.8s
+PASS  schedule_affinity_and_failback               3.9s
+PASS  schedule_runtime_add                         3.6s
+PASS  schedule_policy_matrix                       4.2s
+PASS  schedule_delete_with_live_session            2.4s
+0 failed
+net_af_packet pipeline
+PASS  nat_basic_roundtrip                          2.4s
+PASS  dr_basic                                     1.6s
+PASS  arp_and_icmp                                 2.1s
+PASS  malformed_dropped                            1.9s
+PASS  ethernet_padding_ignored                     1.6s
+PASS  service_port_filter                          1.9s
+PASS  failed_forward_does_not_leak_session         1.6s
+PASS  reverse_table_recycled                      14.7s
+PASS  reverse_table_capacity_cycles               29.0s
+PASS  multicore_concurrent_sessions               12.4s
+PASS  too_many_lcores_rejected                     1.0s
+PASS  pipeline_dispatch                            2.8s
+PASS  pipeline_needs_two_lcores                    1.1s
+PASS  packet_counters                              2.0s
+PASS  packet_counters_dr                           1.7s
+PASS  checksum_integrity                           1.8s
+PASS  control_boundaries                           1.2s
+PASS  control_deadline                             2.5s
+PASS  control_bind_failure                         1.1s
+PASS  health_without_socket                        5.2s
+PASS  probe_port_exhaustion                        3.4s
+PASS  clean_shutdown                               1.5s
+PASS  tcp_state_machine                            3.4s
+PASS  local_ips_and_services                       2.4s
+PASS  toa_and_timestamp                            2.8s
+PASS  icmp_errors                                  3.5s
+PASS  neighbor_resolution                          4.5s
+PASS  gateway_routing                              4.5s
+PASS  health_check                                10.1s
+PASS  control_plane                                5.9s
+PASS  log_file                                     3.4s
+PASS  schedule_weighted_load                       2.4s
+PASS  schedule_multicore_caps                      2.4s
+PASS  schedule_quota_recycle                       3.1s
+PASS  schedule_failed_creation                     2.5s
+PASS  schedule_affinity_and_failback               3.8s
+PASS  schedule_runtime_add                         3.6s
+PASS  schedule_policy_matrix                       4.2s
+PASS  schedule_delete_with_live_session            2.4s
+0 failed
+l4lb: pipeline, scheduler=weighted_p2c, 1 worker(s), ring 16384, lcores 1-2; gen lcores 3-5
+device: net_memif0,rsize=14, EAL --no-pci --no-huge --no-shconf --no-telemetry
+traffic: UDP 60B+FCS, 10000 flows, reflect=1, 15s per rate
+target      gen_tx  gen_back    fwd_in   fwd_out  fwd_total  rcv_busy       wk_busy   lb_loss
+0.20M         200k      200k      200k      200k       400k      3.5%         11.2%    0.000%
+RESULT tx=3000000 tx_fail=0 rx=6000005 reflected=3000000 reflect_fail=0 to_client=3000000 other=5 sec=15.00 tx_pps=200004 client_pps=200004
+svc.0.active 10000
+rs.1.active 5000
+rs.2.active 5000
+l4lb: pipeline, scheduler=wlc, 1 worker(s), ring 16384, lcores 1-2; gen lcores 3-5
+device: net_memif0,rsize=14, EAL --no-pci --no-huge --no-shconf --no-telemetry
+traffic: UDP 60B+FCS, 10000 flows, reflect=1, 15s per rate
+target      gen_tx  gen_back    fwd_in   fwd_out  fwd_total  rcv_busy       wk_busy   lb_loss
+0.20M         200k      200k      200k      200k       400k      3.6%         10.8%    0.000%
+RESULT tx=3000000 tx_fail=0 rx=6000005 reflected=3000000 reflect_fail=0 to_client=3000000 other=5 sec=15.00 tx_pps=200001 client_pps=200001
+svc.0.active 10000
+rs.1.active 5000
+rs.2.active 5000
+l4lb: pipeline, scheduler=maglev, 1 worker(s), ring 16384, lcores 1-2; gen lcores 3-5
+device: net_memif0,rsize=14, EAL --no-pci --no-huge --no-shconf --no-telemetry
+traffic: UDP 60B+FCS, 10000 flows, reflect=1, 15s per rate
+target      gen_tx  gen_back    fwd_in   fwd_out  fwd_total  rcv_busy       wk_busy   lb_loss
+0.20M         200k      200k      200k      200k       400k      3.8%         11.7%    0.000%
+RESULT tx=3000000 tx_fail=0 rx=6000005 reflected=3000000 reflect_fail=0 to_client=3000000 other=5 sec=15.00 tx_pps=200004 client_pps=200004
+svc.0.active 10000
+rs.1.active 4934
+rs.2.active 5066

@@ -403,6 +403,119 @@ def packet_counters_dr():
 
 
 @test
+def checksum_integrity():
+    """Software verification before TOA, NAT or ICMP reply."""
+    with LB(BIN) as lb:
+        packets = [tcp(CLIENT, VIP, 45201, 80, data=b"odd"),
+                   udp(CLIENT, VIP, 45202, 80, data=b"odd"),
+                   icmp_echo(CLIENT, VIP, data=b"odd")]
+        bad = [eth(b[:-1] + bytes([b[-1] ^ 1])) for b in packets]
+        bad.append(eth(packets[0][:8] + b"\x01" + packets[0][9:]))
+        out = lb.xchg(bad)
+        expect(not to_rs(out) and not [f for f in out if f.proto == ICMP],
+               "corrupt packet accepted")
+        u = packets[1]
+        zero = u[:26] + b"\0\0" + u[28:]
+        good = to_rs(lb.xchg([eth(packets[0]), eth(zero)]))
+        expect(len(good) == 2 and any(f.proto == UDP and f.raw[40:42] == b"\0\0"
+                                     for f in good), "zero UDP checksum lost")
+
+
+@test
+def control_boundaries():
+    import socket
+    with LB(BIN, mode="dr") as lb:
+        before = lb.ctl("services")
+        for idx in (2, 65535, 65536, 4294967295):
+            expect(lb.ctl("add %d 10.0.0.33:80" % idx).startswith("error"),
+                   "invalid service accepted")
+        expect(lb.ctl("add 0 10.0.0.33:8080").startswith("error"), "DR mismatch")
+        for data in (b"disable 1", b"disable 1" + b" " * 1024 + b"\n",
+                     b"services\n"):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(lb.ctl_path)
+                s.sendall(data)
+        expect(lb.ctl("services") == before, "partial command changed snapshot")
+
+
+@test
+def control_deadline():
+    import socket
+    with LB(BIN) as lb:
+        before = lb.ctl("services")
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(lb.ctl_path)
+            s.sendall(b"disable 1")
+            time.sleep(0.65)
+            s.sendall(b" ")
+            time.sleep(0.55)
+            expect(s.recv(1024) == b"", "incomplete command got a response")
+        expect(lb.ctl("services") == before, "deadline executed a partial command")
+
+
+@test
+def control_bind_failure():
+    import tempfile
+    from test_features import HC_CONF
+    with tempfile.NamedTemporaryFile() as busy:
+        with LB(BIN, conf=HC_CONF + "\n[control]\nsocket=" + busy.name + "\n") as lb:
+            expect(lb.proc.wait(timeout=5) != 0 and not lb.started(), lb.read_log())
+            expect(os.path.isfile(busy.name), "control path was overwritten")
+
+
+@test
+def health_without_socket():
+    from test_features import HC_CONF, _answer_probes
+    with LB(BIN, conf=HC_CONF + "\n[control]\nsocket =\n") as lb:
+        expect(lb.started(), lb.log[-1200:])
+        _answer_probes(lb, 3.5, rs2_up=False)
+        out = to_rs(lb.xchg([syn(45500 + i) for i in range(12)]))
+        flows = [f for f in out if f.src != "10.0.0.9"]
+        expect(len(flows) == 12 and {f.dst for f in flows} == {RS_IP[1]},
+               "failed RS still active without management socket")
+
+
+@test
+def probe_port_exhaustion():
+    """1001 backends, 1000 ports. Only a valid response should release a port."""
+    conf = """[global]
+mode=nat
+[network]
+hc_src=10.0.0.9
+[healthcheck]
+enabled=yes
+interval=1
+timeout=10000
+"""
+    for i in range(1001):
+        if i % 256 == 0:
+            conf += "[service.s%d]\nvip=10.0.0.1\nport=%d\n" % (i, 80 + i // 256)
+        conf += "server%d=10.0.0.11:%d:1:02:00:00:00:00:11\n" % (i, 1000 + i)
+    with LB(BIN, conf=conf) as lb:
+        expect(lb.started(), lb.log[-1000:])
+        def probes(frames):
+            return [f for f in frames if f.proto == TCP and f.src == "10.0.0.9"
+                    and f.flags & SYN]
+        sent = probes(lb.startup_frames + lb.recv(timeout=1.6, idle=1.6))
+        ports = {f.sport for f in sent}
+        expect(len(sent) == 1000 and ports == set(range(61000, 62000)),
+               "observed %d probes on %d ports" % (len(sent), len(ports)))
+        counts = dict(row.split(" ", 1) for row in lb.ctl("counters").splitlines())
+        expect(int(counts["stat.hc_port_deferred"]) > 0, "no deferral")
+        f = sent[0]
+        def answer(flags, ack):
+            return eth(tcp(f.dst, f.src, f.dport, f.sport, flags, ack=ack),
+                       src=RS_MAC[1])
+        ack = (f.seq + 1) & 0xffffffff
+        expect(not probes(lb.xchg([answer(ACK, ack), answer(SYN | ACK, f.seq)])),
+               "unrelated reply freed a port")
+        retry = probes(lb.xchg([answer(SYN | ACK, ack)]))
+        expect(len(retry) == 1 and retry[0].sport == f.sport and
+               retry[0].dport not in {s.dport for s in sent}, "deferred probe lost")
+
+
+@test
 def clean_shutdown():
     """signal handler: SIGTERM exits cleanly with final statistics"""
     import signal
@@ -416,7 +529,8 @@ def clean_shutdown():
 
 def _register_feature_tests():
     import test_features
-    for fn in test_features.ALL:
+    import test_scheduling
+    for fn in test_features.ALL + test_scheduling.ALL:
         def wrapper(fn=fn):
             fn(BIN)
         wrapper.__name__ = fn.__name__

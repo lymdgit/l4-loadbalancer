@@ -43,6 +43,7 @@ RsTotal rs_total(uint32_t rs_id) {
     if (!w || !w->rs_stats)
       continue;
     const RsCounters &c = w->rs_stats[rs_id];
+    t.active += c.active.load(std::memory_order_relaxed);
     t.conns += stat_get(c.conns);
     t.pkts_in += stat_get(c.pkts_in);
     t.bytes_in += stat_get(c.bytes_in);
@@ -57,9 +58,17 @@ uint64_t sessions_active(const StatsTotal &t) {
   return t[ST_SESS_NEW] > gone ? t[ST_SESS_NEW] - gone : 0;
 }
 
-void post_master_event(const MasterEvent &ev) {
+void post_master_event(WorkerCtx &w, const MasterEvent &ev) {
   MasterEvent copy = ev;
-  rte_ring_mp_enqueue_elem(g_dp.master_ring, &copy, sizeof(copy));
+  if (rte_ring_mp_enqueue_elem(g_dp.master_ring, &copy, sizeof(copy)) != 0) {
+    switch (ev.type) {
+    case EV_ARP_FOR_US: w.stats.add(ST_EVENT_ARP_REQUEST_LOST); break;
+    case EV_ARP_REPLY: w.stats.add(ST_EVENT_ARP_REPLY_LOST); break;
+    case EV_NEIGH_HINT: w.stats.add(ST_EVENT_HINT_LOST); break;
+    case EV_NEIGH_MISS: w.stats.add(ST_EVENT_MISS_LOST); break;
+    case EV_HC_RESP: w.stats.add(ST_EVENT_HC_LOST); break;
+    }
+  }
 }
 
 } // namespace l4lb

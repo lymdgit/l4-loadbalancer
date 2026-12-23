@@ -61,6 +61,8 @@ class LB:
         # 配置的 RX 队列数，否则多出来的 socket 收到的包没人读
         workers = len(expand_lcores(lcores)) - (1 if dataplane == "pipeline" else 0)
         self.qpairs = qpairs or workers + 1
+        self.no_huge = os.environ.get("L4T_NO_HUGE") == "1"
+        self.buffered = []
         self.proc = None
         self.log = ""
         # 日志写文件且不输出 stderr 时，从这个文件判断启动完成
@@ -80,6 +82,20 @@ class LB:
                "--file-prefix", "l4t%d" % os.getpid(), "-m", "1024",
                "--vdev=net_af_packet0,iface=%s,qpairs=%d,framecnt=32768" % (IFACE_LB, self.qpairs),
                "--", "--lb-config", self.conf_path] + self.extra_args
+        if self.no_huge:
+            cmd[3:4] = ["--no-huge", "--no-shconf", "--no-telemetry"]
+            cmd = [arg.replace("framecnt=32768", "framecnt=1024") for arg in cmd]
+        # Capture startup GARP and zero-delay health probes as well.
+        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                                  socket.htons(0x0003))
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, 33, 64 << 20)  # SO_RCVBUFFORCE
+            self.sock.setsockopt(socket.SOL_SOCKET, 32, 16 << 20)  # SO_SNDBUFFORCE
+        except PermissionError:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 << 20)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 << 20)
+        self.sock.bind((IFACE_PEER, 0))
+        self.sock.setblocking(False)
         self.proc = subprocess.Popen(cmd, stdout=self.log_file,
                                      stderr=subprocess.STDOUT)
         deadline = time.time() + 15
@@ -89,12 +105,6 @@ class LB:
             if self.proc.poll() is not None:
                 break
             time.sleep(0.1)
-        self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
-                                  socket.htons(0x0003))
-        self.sock.setsockopt(socket.SOL_SOCKET, 33, 64 << 20)  # SO_RCVBUFFORCE
-        self.sock.setsockopt(socket.SOL_SOCKET, 32, 16 << 20)  # SO_SNDBUFFORCE
-        self.sock.bind((IFACE_PEER, 0))
-        self.sock.setblocking(False)
         self.startup_frames = self.recv(timeout=0.3, idle=0.3)
         return self
 
@@ -114,7 +124,12 @@ class LB:
         return self.log
 
     def send(self, frames, gap=0.0):
-        for f in frames:
+        for i, f in enumerate(frames):
+            # Small AF_PACKET rings and unprivileged socket buffers cannot
+            # hold an entire 20k-frame test. Drain replies during injection.
+            if self.no_huge and i and i % 128 == 0:
+                time.sleep(0.001)
+                self._collect(self.buffered)
             while True:
                 try:
                     self.sock.send(f)
@@ -124,22 +139,24 @@ class LB:
             if gap:
                 time.sleep(gap)
 
+    def _collect(self, got):
+        while True:
+            try:
+                raw, addr = self.sock.recvfrom(65535)
+            except BlockingIOError:
+                return
+            if addr[2] != socket.PACKET_OUTGOING:
+                got.append(Frame(raw))
+
     def recv(self, timeout=1.0, idle=0.3):
-        """Collect frames emitted by the LB until `idle` seconds of silence."""
-        got = []
+        """Collect frames emitted by the LB until a period of silence."""
+        got, self.buffered = self.buffered, []
         deadline = time.time() + timeout
         last = time.time()
         while time.time() < deadline and time.time() - last < idle:
             if select.select([self.sock], [], [], 0.05)[0]:
-                while True:
-                    try:
-                        raw, addr = self.sock.recvfrom(65535)
-                    except BlockingIOError:
-                        break
-                    if addr[2] == socket.PACKET_OUTGOING:
-                        continue
-                    got.append(Frame(raw))
-                    last = time.time()
+                self._collect(got)
+                last = time.time()
         return got
 
     def drain(self, t=0.2):

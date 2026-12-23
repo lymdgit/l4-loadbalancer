@@ -8,13 +8,20 @@
 - **两种数据面模式**（`dataplane`）：
   - `pipeline`：1 个收包核按会话 owner 分发到 N 个转发核，适合不支持 RSS 的网卡（如 VMware vmxnet3），见 `docs/pipeline改造.md`
   - `rtc`：Run-to-Completion，每个核独占 RX/TX 队列，网卡 RSS 分流
-- **无锁多核**：会话表 per-worker（rte_hash + 预分配数组 + 时间轮），热路径无锁、无原子 RMW、无 malloc。FULLNAT 回程按 SNAT 端口回到创建会话的核（RSS 时按 Toeplitz 反算选端口，不依赖 rte_flow）。ARP、健康检查、统计在独立的 master 线程，所有转发核代码相同
+- **无锁多核**：会话表 per-worker（rte_hash + 预分配数组 + 时间轮），转发热路径无锁、无 malloc。启用连接硬上限时，建连和回收会对共享配额做原子读改写。FULLNAT 回程按 SNAT 端口回到创建会话的核（RSS 时按 Toeplitz 反算选端口，不依赖 rte_flow）。ARP、健康检查、统计在独立的 master 线程，所有转发核代码相同
 - **FULLNAT**：Local IP 池、TCP 状态机（各状态独立超时）、TOA 透传客户端地址、去除 SYN timestamp、ICMP 差错报文转换
-- **调度**：加权轮询（平滑 WRR）、Maglev 一致性哈希，按服务配置
+- **调度**：按服务选择 WRR、Maglev、最少连接、双随机选择、随机、SED、NQ 或顺序故障切换，支持备用组、慢启动和连接上限。见[调度策略与上线验收](docs/调度策略与上线验收.md)及[配置示例](config/lb_scheduling.conf)
 - **邻居与路由**：ARP 主动解析与老化、免费 ARP、直连/网关路由，下一跳 MAC 缓存在会话中
 - **健康检查**：数据面内 TCP 探测，RS 故障自动摘除、恢复后加回
 - **控制面**：unix socket 命令，运行时调整权重、排空、增删 RS；配置以 RCU 快照发布，数据面无锁读取
 - **可观测性**：异步落盘日志（不阻塞转发核，按大小轮转）；按核忙碌率（只计处理包的 TSC 周期）、网卡丢包、按 RS 的包/字节计数；`delta` 计算压测区间的 PPS / bps
+
+### 上线前检查
+
+- [修复记录与上线验收](docs/上线验收-2026-12-19.md)列出了回归结果、兼容性变更和物理网卡验证步骤。
+- 新格式 DR 服务要求 RS 与 VIP 端口相同。旧版多端口配置自动按 VIP 端口展开，健康探测使用展开后的端口。
+- `[control]` 中 `socket =` 留空可关闭管理接口，健康状态仍独立发布。指定路径被占用时启动失败，程序不会覆盖已有节点。
+- `[global]` 下的 `pipeline_ring_size` 默认 4096，可设为 256 到 65536 之间的 2 的幂。仅 pipeline 使用，每个 worker 分配一个 ring，mbuf 池容量同步调整。根据丢包、内存和延迟实测决定大小。
 
 ## 二、目录
 
@@ -26,7 +33,7 @@ scripts/           setup_dpdk_env.sh（大页/驱动/网卡接管）、l4lbctl.p
 include/ src/      一一对应：
   common/          配置、日志、统计、公共类型
   protocol/        协议头、解析、校验和、ARP/ICMP 报文构造
-  lb/              会话表、TCP 状态机、调度器（WRR/Maglev）
+  lb/              会话表、TCP 状态机、调度器和连接准入
   forward/         FULLNAT/DR 报文改写、TOA、ICMP 差错转换
   net/             邻居表、路由
   ctrl/            配置快照、健康检查、控制命令

@@ -17,6 +17,19 @@
 namespace l4lb {
 
 namespace {
+// The packed reverse key can start at an odd offset within a Session.
+// Do not pass it directly to rte_hash_crc's aligned word loads.
+uint32_t tuple_crc(const void *key, uint32_t, uint32_t seed) {
+  static_assert(sizeof(FiveTuple) == 13);
+  const auto *p = static_cast<const uint8_t *>(key);
+  uint64_t addresses;
+  uint32_t ports;
+  std::memcpy(&addresses, p, sizeof(addresses));
+  std::memcpy(&ports, p + 8, sizeof(ports));
+  return rte_hash_crc_1byte(p[12], rte_hash_crc_4byte(
+      ports, rte_hash_crc_8byte(addresses, seed)));
+}
+
 /// tick 是 1 秒粒度、且只在整秒推进：+1 保证会话至少存活 timeout 秒
 inline uint64_t deadline(uint64_t now_tick, uint32_t timeout) {
   return now_tick + (timeout ? timeout : 1) + 1;
@@ -35,7 +48,7 @@ bool SessionTable::init(const char *name, uint32_t capacity, int socket_id,
   params.name = name;
   params.entries = capacity * 2 + capacity / 2;
   params.key_len = sizeof(FiveTuple);
-  params.hash_func = rte_hash_crc;
+  params.hash_func = tuple_crc;
   params.hash_func_init_val = 0;
   params.socket_id = socket_id;
   params.extra_flag = RTE_HASH_EXTRA_FLAGS_EXT_TABLE; // 桶满时用扩展桶，不失败
@@ -124,6 +137,18 @@ void SessionTable::remove(Session *s) {
   if (s->flags & SF_FULLNAT)
     rte_hash_del_key(hash_, &s->server);
   wheel_unlink(idx);
+  if (stats_ && s->rs_id) {
+    auto &active = stats_[s->rs_id].active;
+    active.store(active.load(std::memory_order_relaxed) - 1,
+                 std::memory_order_relaxed);
+    auto &count = service_active_[s->svc_idx];
+    count.store(count.load(std::memory_order_relaxed) - 1,
+                std::memory_order_relaxed);
+    if (s->flags & SF_RS_LIMIT)
+      limits_->backend[s->rs_id].release();
+    if (s->flags & SF_SVC_LIMIT)
+      limits_->service[s->svc_idx].release();
+  }
   s->wheel_prev = kFree;
   free_stack_[free_top_++] = idx;
 }

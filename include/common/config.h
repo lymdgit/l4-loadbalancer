@@ -38,10 +38,19 @@ constexpr uint16_t kHcPortMax = 61999;
 /// 容量上限（控制面校验用）
 constexpr size_t kMaxServices = 64;
 constexpr size_t kMaxRsPerService = 256;
+constexpr uint32_t kMaxRsId = kMaxServices * kMaxRsPerService;
 constexpr size_t kMaxLocalIps = 64;
 
 /// 调度算法
-enum class SchedulerType { WRR, MAGLEV };
+enum class SchedulerType {
+  WRR, MAGLEV, LC, WLC, P2C, WEIGHTED_P2C, RANDOM, WEIGHTED_RANDOM,
+  SED, NQ, FAILOVER
+};
+enum class HashKey { FIVE_TUPLE, SRC_IP, SRC_IP_PORT, SRC_DST_IP };
+const char *sched_name(SchedulerType type);
+const char *hash_key_name(HashKey key);
+bool uses_load(SchedulerType type);
+bool uses_weight(SchedulerType type);
 
 /// 数据面模式（docs/pipeline改造.md）
 enum class DataplaneMode {
@@ -55,6 +64,8 @@ struct RsConf {
   uint16_t port = 0;   ///< 主机字节序
   uint32_t weight = 1; ///< 0 表示不接新连接
   MacAddr mac{};       ///< 全 0 表示通过 ARP 解析
+  uint32_t max_connections = 0;
+  bool backup = false;
 };
 
 /// 一个虚拟服务：VIP:port/proto -> 一组 RS
@@ -65,6 +76,9 @@ struct ServiceConf {
   uint8_t proto = 6;      ///< 6=TCP 17=UDP
   SchedulerType sched = SchedulerType::WRR;
   std::vector<RsConf> rs;
+  HashKey hash_key = HashKey::FIVE_TUPLE;
+  uint32_t max_connections = 0; // 0 表示不限，按服务统计
+  uint32_t slow_start = 0;      // 上线后的升权时间，秒
 };
 
 /// TCP/UDP 各状态超时（秒）
@@ -95,6 +109,7 @@ struct LbConfig {
   bool log_stderr = true;          ///< 写文件的同时输出到 stderr
   uint32_t stats_interval = 10;    ///< 周期统计（含速率、忙碌率）的日志间隔（秒）
   uint32_t max_sessions = 1 << 20; ///< 所有 worker 合计
+  uint32_t pipeline_ring_size = 4096; ///< 每个 worker 的接收 ring，2 的幂
   TimeoutConf timeouts;
   bool toa = false;                ///< FULLNAT 下插入 TOA 选项透传客户端地址
   bool strip_tcp_timestamp = true; ///< FULLNAT 下去掉 SYN 中的 TCP timestamp

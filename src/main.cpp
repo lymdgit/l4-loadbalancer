@@ -201,7 +201,7 @@ int main(int argc, char *argv[]) {
   unsigned nb_mbufs = plan.rx_queues * RX_RING_SIZE +
                       plan.tx_queues * TX_RING_SIZE +
                       num_workers * (REDIRECT_RING_SIZE + BURST_SIZE * 2) +
-                      (g_dp.pipeline ? num_workers * RX_RING_ELEMS : 0) +
+                      (g_dp.pipeline ? num_workers * g_dp.cfg.pipeline_ring_size : 0) +
                       (num_lcores + 1) * MBUF_CACHE_SIZE * 2 + 4096;
   g_dp.pool = rte_pktmbuf_pool_create("MBUF_POOL", nb_mbufs, MBUF_CACHE_SIZE, 0,
                                       RTE_MBUF_DEFAULT_BUF_SIZE, g_dp.socket_id);
@@ -256,7 +256,8 @@ int main(int argc, char *argv[]) {
   if (!g_dp.master_ring || !g_dp.health_ring)
     return fail("Failed to create rings");
 
-  g_dp.snapshots.init(g_dp.cfg, g_dp.qsbr);
+  if (!g_dp.snapshots.init(g_dp.cfg, g_dp.qsbr))
+    return fail("Invalid snapshot capacity");
 
   // ---- worker 上下文：worker 下标 = TX 队列号 ----
   g_dp.num_workers = num_workers;
@@ -283,10 +284,13 @@ int main(int argc, char *argv[]) {
                            RTE_CACHE_LINE_SIZE, g_dp.socket_id));
     if (!w->rs_stats)
       return fail("Failed to allocate RS counters");
+    for (uint32_t id = 0; id < kMaxRsCounters; ++id)
+      new (&w->rs_stats[id]) RsCounters();
     char name[32];
     snprintf(name, sizeof(name), "sess_%u", i);
     if (!w->sessions.init(name, per_worker, g_dp.socket_id, 1))
       return fail("Failed to create session table");
+    w->sessions.bind_accounting(w->rs_stats, &g_dp.limits);
     snprintf(name, sizeof(name), "redirect_%u", i);
     w->redirect_ring = rte_ring_create(name, REDIRECT_RING_SIZE,
                                        g_dp.socket_id, RING_F_SC_DEQ);
@@ -294,7 +298,8 @@ int main(int argc, char *argv[]) {
       return fail("Failed to create redirect ring");
     if (g_dp.pipeline) {
       snprintf(name, sizeof(name), "rx_%u", i);
-      w->rx_ring = rte_ring_create(name, RX_RING_ELEMS, g_dp.socket_id,
+      w->rx_ring = rte_ring_create(name, g_dp.cfg.pipeline_ring_size,
+                                   g_dp.socket_id,
                                    RING_F_SP_ENQ | RING_F_SC_DEQ);
       if (!w->rx_ring)
         return fail("Failed to create rx ring");
@@ -318,22 +323,23 @@ int main(int argc, char *argv[]) {
   }
 
   ControlServer ctl;
-  if (!g_dp.cfg.control_socket.empty() && !ctl.start(g_dp.cfg.control_socket))
-    LOG_WARN("control socket disabled");
+  if (!ctl.start(g_dp.cfg.control_socket))
+    return fail("Failed to start control or health publisher");
 
-  LOG_INFO("========================================================");
-  LOG_INFO("L4 Load Balancer is running! mode=%s dataplane=%s",
-           g_dp.cfg.mode == ForwardMode::NAT ? "FULLNAT" : "DR",
-           g_dp.pipeline ? "pipeline" : "rtc");
-  LOG_INFO("========================================================");
-
-  if (!master_start(g_dp.master)) {
+  bool started = master_start(g_dp.master);
+  for (uint16_t i = g_dp.pipeline ? 0 : 1; started && i < num_workers; ++i) {
+    if (rte_eal_remote_launch(worker_loop, g_dp.workers[i],
+                              g_dp.workers[i]->lcore_id) != 0) {
+      LOG_ERROR("Failed to launch worker %u", i);
+      started = false;
+    }
+  }
+  if (!started) {
     g_running.store(false);
   } else {
-    // pipeline：worker 全在 worker lcore 上，main lcore 跑 receiver
-    for (uint16_t i = g_dp.pipeline ? 0 : 1; i < num_workers; ++i)
-      rte_eal_remote_launch(worker_loop, g_dp.workers[i],
-                            g_dp.workers[i]->lcore_id);
+    LOG_INFO("L4 Load Balancer is running! mode=%s dataplane=%s",
+             g_dp.cfg.mode == ForwardMode::NAT ? "FULLNAT" : "DR",
+             g_dp.pipeline ? "pipeline" : "rtc");
     if (g_dp.pipeline)
       receiver_loop(nullptr);
     else
@@ -396,7 +402,7 @@ int main(int argc, char *argv[]) {
     WorkerCtx *w = g_dp.workers[i];
     w->sessions.destroy();
     for (struct rte_ring *r : {w->redirect_ring, w->rx_ring}) {
-      void *m;
+      void *m = nullptr;
       while (r && rte_ring_sc_dequeue(r, &m) == 0)
         rte_pktmbuf_free(static_cast<struct rte_mbuf *>(m));
       rte_ring_free(r);
@@ -419,5 +425,5 @@ int main(int argc, char *argv[]) {
   if (uint64_t d = Logger::instance().dropped())
     LOG_WARN("%lu log messages were dropped (queue full)", d);
   Logger::instance().shutdown();
-  return 0;
+  return started ? 0 : 1;
 }

@@ -18,6 +18,11 @@ using namespace l4lb;
 
 static rte_mempool *g_pool;
 
+static void put_ip(uint8_t *dst, const char *ip) {
+  uint32_t addr = inet_addr(ip);
+  memcpy(dst, &addr, sizeof(addr));
+}
+
 // ---- 构包 ----
 static uint16_t csum(const uint8_t *p, size_t n) {
   return IpChecksum::calculate(p, n);
@@ -38,8 +43,8 @@ static std::vector<uint8_t> tcp_frame(const std::vector<uint8_t> &opts,
   ip[7] = frag & 0xff;
   ip[8] = 64;
   ip[9] = 6;
-  *reinterpret_cast<uint32_t *>(ip + 12) = inet_addr("1.2.3.4");
-  *reinterpret_cast<uint32_t *>(ip + 16) = inet_addr("10.0.0.1");
+  put_ip(ip + 12, "1.2.3.4");
+  put_ip(ip + 16, "10.0.0.1");
   uint16_t c = csum(ip, 20);
   memcpy(ip + 10, &c, 2);
   auto *tcp = reinterpret_cast<TcpHeader *>(ip + 20);
@@ -49,7 +54,8 @@ static std::vector<uint8_t> tcp_frame(const std::vector<uint8_t> &opts,
   tcp->data_offset = static_cast<uint8_t>((thl / 4) << 4);
   tcp->flags = flags;
   tcp->window = htons(1000);
-  memcpy(ip + 40, opts.data(), opts.size());
+  if (!opts.empty())
+    memcpy(ip + 40, opts.data(), opts.size());
   memcpy(ip + 20 + thl, payload.data(), payload.size());
   L4Checksum::recalculate_tcp_checksum(reinterpret_cast<IPv4Header *>(ip), tcp,
                                        thl + payload.size());
@@ -89,6 +95,18 @@ static NatRewrite rw() {
 }
 
 // ---- 解析 ----
+
+TEST(unaligned_odd_checksum) {
+  const uint8_t bytes[] = {0, 1, 2, 3, 4, 5};
+  CHECK_EQ(ntohs(IpChecksum::calculate(bytes + 1, 5)), 0xf6f9);
+  auto frame = tcp_frame({}, "odd", TCP_SYN);
+  std::vector<uint8_t> shifted(1, 0);
+  shifted.insert(shifted.end(), frame.begin(), frame.end());
+  auto *ip = reinterpret_cast<IPv4Header *>(shifted.data() + 15);
+  CHECK_EQ(L4Checksum::calculate(*ip, shifted.data() + 35, 23), 0);
+  shifted.back() ^= 1;
+  CHECK(L4Checksum::calculate(*ip, shifted.data() + 35, 23) != 0);
+}
 
 TEST(parse_valid_and_padded) {
   auto f = tcp_frame({}, "", 0x02);
@@ -217,8 +235,8 @@ TEST(icmp_error_translation) {
   ip[3] = 56;
   ip[8] = 64;
   ip[9] = 1;
-  *reinterpret_cast<uint32_t *>(ip + 12) = inet_addr("10.0.0.254");
-  *reinterpret_cast<uint32_t *>(ip + 16) = inet_addr("10.0.0.2");
+  put_ip(ip + 12, "10.0.0.254");
+  put_ip(ip + 16, "10.0.0.2");
   uint8_t *icmp = ip + 20;
   icmp[0] = 3;
   icmp[1] = 4;
@@ -226,8 +244,8 @@ TEST(icmp_error_translation) {
   iip[0] = 0x45;
   iip[3] = 60;
   iip[9] = 6;
-  *reinterpret_cast<uint32_t *>(iip + 12) = inet_addr("10.0.0.2");
-  *reinterpret_cast<uint32_t *>(iip + 16) = inet_addr("10.0.0.11");
+  put_ip(iip + 12, "10.0.0.2");
+  put_ip(iip + 16, "10.0.0.11");
   *reinterpret_cast<uint16_t *>(iip + 20) = htons(10007);
   *reinterpret_cast<uint16_t *>(iip + 22) = htons(8080);
   rte_mbuf *m = to_mbuf(f);
@@ -236,6 +254,10 @@ TEST(icmp_error_translation) {
                               rte_pktmbuf_data_len(m), meta) == ParseResult::OK);
   IcmpErrorInfo info;
   CHECK(ProtocolParser::parse_icmp_error(rte_pktmbuf_mtod(m, uint8_t *), meta, info));
+  CHECK_EQ(rte_be_to_cpu_16(info.inner.src_port), 10007);
+  std::vector<uint8_t> shifted(1, 0);
+  shifted.insert(shifted.end(), f.begin(), f.end());
+  CHECK(ProtocolParser::parse_icmp_error(shifted.data() + 1, meta, info));
   CHECK_EQ(rte_be_to_cpu_16(info.inner.src_port), 10007);
   FiveTuple client(inet_addr("1.2.3.4"), inet_addr("10.0.0.1"), htons(40000),
                    htons(80), 6);
@@ -246,7 +268,9 @@ TEST(icmp_error_translation) {
   CHECK_EQ(csum(base + 14, 20), 0);
   CHECK_EQ(csum(base + 34, 36), 0);  // ICMP 校验和
   CHECK_EQ(csum(base + 42, 20), 0);  // 内层 IP 校验和
-  CHECK_EQ(*reinterpret_cast<uint32_t *>(base + 14 + 16), inet_addr("1.2.3.4"));
+  uint32_t dst;
+  memcpy(&dst, base + 14 + 16, sizeof(dst));
+  CHECK_EQ(dst, inet_addr("1.2.3.4"));
   CHECK_EQ(*reinterpret_cast<uint16_t *>(base + 62), htons(40000));
   rte_pktmbuf_free(m);
 }

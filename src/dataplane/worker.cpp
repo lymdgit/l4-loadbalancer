@@ -329,7 +329,7 @@ std::string format_counters() {
   };
 
   std::ostringstream os;
-  // key 名字固定，供脚本解析（scripts/l4lbctl.py delta）；值均为启动以来的累计值
+  // key 名字固定，供脚本解析（scripts/l4lbctl.py delta）；active 为瞬时会话数，conns 为累计建连数
   os << "time_ns " << ts << "\n"
      << "uptime_ns " << up_ns << "\n"
      << "mode " << (g_dp.cfg.mode == ForwardMode::NAT ? "fullnat" : "dr") << "\n"
@@ -356,6 +356,9 @@ std::string format_counters() {
      << "drops " << t.drops() << "\n";
   for (unsigned i = 0; i < ST_COUNT; ++i)
     os << "stat." << stat_name(static_cast<Stat>(i)) << " " << t.c[i] << "\n";
+  os << "master_queue_peak " << stat_get(g_dp.master_peak) << "\n"
+     << "hc_max_lag_ms " << stat_get(g_dp.probe_lag_ms) << "\n"
+     << "snapshot_max_publish_us " << g_dp.snapshots.peak_publish_us() << "\n";
   // 各线程忙碌时间（有包处理的轮次）和处理的包数：delta 据此算区间忙碌率、每包周期
   auto busy_ns = [](const WorkerStats &st) {
     return static_cast<uint64_t>(static_cast<double>(st.busy()) * 1e9 /
@@ -374,6 +377,8 @@ std::string format_counters() {
   }
   for (const auto &svc : g_dp.snapshots.list()) {
     RsTotal sum;
+    for (uint16_t i = 0; i < g_dp.num_workers; ++i)
+      sum.active += g_dp.workers[i]->sessions.service_active(svc.idx);
     std::ostringstream rs_os;
     for (const auto &r : svc.rs) {
       RsTotal c = rs_total(r.id);
@@ -385,6 +390,7 @@ std::string format_counters() {
       std::string k = "rs." + std::to_string(r.id) + ".";
       rs_os << k << "svc " << svc.idx << "\n"
             << k << "addr " << ip_to_string(r.ip) << ":" << r.port << "\n"
+            << k << "active " << c.active << "\n"
             << k << "conns " << c.conns << "\n"
             << k << "pkts_in " << c.pkts_in << "\n"
             << k << "bytes_in " << c.bytes_in << "\n"
@@ -395,6 +401,7 @@ std::string format_counters() {
     os << k << "name " << svc.name << "\n"
        << k << "addr " << ip_to_string(svc.vip) << ":" << svc.port << "/"
        << (svc.proto == 17 ? "udp" : "tcp") << "\n"
+       << k << "active " << sum.active << "\n"
        << k << "conns " << sum.conns << "\n"
        << k << "pkts_in " << sum.pkts_in << "\n"
        << k << "bytes_in " << sum.bytes_in << "\n"
@@ -408,12 +415,14 @@ std::string format_counters() {
 std::string format_rs_stats() {
   std::ostringstream os;
   char line[256];
-  snprintf(line, sizeof(line), "%-34s %10s %10s %10s %10s %10s\n", "",
-           "conns", "inpkts", "inbytes", "outpkts", "outbytes");
+  snprintf(line, sizeof(line), "%-34s %10s %10s %10s %10s %10s %10s\n", "",
+           "conns", "inpkts", "inbytes", "outpkts", "outbytes", "active");
   os << line;
   for (const auto &svc : g_dp.snapshots.list()) {
     std::vector<std::pair<std::string, RsTotal>> rows;
     RsTotal sum;
+    for (uint16_t i = 0; i < g_dp.num_workers; ++i)
+      sum.active += g_dp.workers[i]->sessions.service_active(svc.idx);
     for (const auto &r : svc.rs) {
       RsTotal c = rs_total(r.id);
       sum.conns += c.conns;
@@ -431,10 +440,11 @@ std::string format_rs_stats() {
     rows.insert(rows.begin(), {head, sum});
     for (const auto &row : rows) {
       const RsTotal &c = row.second;
-      snprintf(line, sizeof(line), "%-34s %10s %10s %10s %10s %10s\n",
+      snprintf(line, sizeof(line), "%-34s %10s %10s %10s %10s %10s %10s\n",
                row.first.c_str(), human(c.conns).c_str(),
                human(c.pkts_in).c_str(), human(c.bytes_in).c_str(),
-               human(c.pkts_out).c_str(), human(c.bytes_out).c_str());
+               human(c.pkts_out).c_str(), human(c.bytes_out).c_str(),
+               human(c.active).c_str());
       os << line;
     }
   }
@@ -518,7 +528,7 @@ int worker_loop(void *arg) {
 
     // 【降频】每 1024 轮读一次时钟，推进时间轮
     if (unlikely((++loops & 1023) == 0)) {
-      w.now_ms = (rte_get_tsc_cycles() - g_dp.start_tsc) * 1000 / g_dp.tsc_hz;
+      w.now_ms = g_dp.elapsed_ms(rte_get_tsc_cycles());
       w.now_tick = 1 + w.now_ms / 1000;
       size_t n = w.sessions.expire(w.now_tick);
       if (n)

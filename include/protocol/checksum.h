@@ -99,6 +99,9 @@ public:
     }
 
     /// 计算伪头部校验和（部分和）
+    static uint16_t calculate(const IPv4Header &ip, const uint8_t *data,
+                              uint16_t len);
+
     static uint32_t calculate_pseudo_header_sum(uint32_t src_ip, uint32_t dst_ip,
                                                 uint8_t protocol, uint16_t length);
 

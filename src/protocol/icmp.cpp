@@ -4,25 +4,12 @@
  */
 
 #include "protocol/icmp.h"
+#include "protocol/checksum.h"
 
 namespace l4lb {
 
 uint16_t IcmpHandler::calculate_checksum(const uint8_t *data, size_t len) {
-  uint32_t sum = 0;
-  const uint16_t *ptr = reinterpret_cast<const uint16_t *>(data);
-
-  while (len > 1) {
-    sum += *ptr++;
-    len -= 2;
-  }
-  if (len == 1) {
-    sum += *reinterpret_cast<const uint8_t *>(ptr);
-  }
-
-  while (sum >> 16) {
-    sum = (sum & 0xFFFF) + (sum >> 16);
-  }
-  return static_cast<uint16_t>(~sum);
+  return IpChecksum::calculate(data, len);
 }
 
 bool IcmpHandler::handle_echo_request(IcmpHeader *icmp, size_t icmp_len) {

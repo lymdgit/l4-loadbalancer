@@ -57,14 +57,19 @@ private:
     uint32_t ok = 0, fail = 0;
   };
 
+  void sync(const Snapshot &snap, uint64_t now_ms);
   void send_probe(WorkerCtx &master, Probe &p, uint64_t now_ms);
   void send_rst(WorkerCtx &master, const Probe &p, const MasterEvent &ev);
   void result(Probe &p, bool ok, uint64_t now_ms);
-  bool build_tcp(WorkerCtx &master, const Probe &p, uint8_t flags,
+  enum class SendResult { Queued, NoNeighbor, NoBuffer };
+  SendResult build_tcp(WorkerCtx &master, const Probe &p, uint8_t flags,
                  uint32_t seq, uint32_t ack);
 
   HealthConf conf_;
   IPv4Addr src_ip_ = 0;
+  uint64_t version_ = UINT64_MAX;
+  std::vector<uint32_t> order_;
+  size_t cursor_ = 0;
   uint16_t next_port_ = kHcPortMin;
   uint32_t isn_seed_ = 0x5a5a1234;
   std::unordered_map<uint32_t, Probe> probes_;   ///< rs_id -> 状态

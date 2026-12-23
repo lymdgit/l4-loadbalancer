@@ -40,7 +40,12 @@ public:
   static std::string execute(const std::string &line);
 
 private:
+  bool listen_on(const std::string &path);
   void run();
+  void serve(int fd);
+  static uint32_t health_main(void *self);
+  rte_thread_t health_thread_{};
+  bool health_started_ = false;
   void drain_health();
   static uint32_t thread_main(void *self);
 

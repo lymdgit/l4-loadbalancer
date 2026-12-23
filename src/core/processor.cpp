@@ -43,18 +43,36 @@ inline bool in_hc_range(Port port_be) {
   return p >= kHcPortMin && p <= kHcPortMax;
 }
 
-inline bool cksum_bad(const struct rte_mbuf *m) {
-  return (m->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) ==
-             RTE_MBUF_F_RX_IP_CKSUM_BAD ||
-         (m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) ==
-             RTE_MBUF_F_RX_L4_CKSUM_BAD;
+inline bool cksum_bad(const rte_mbuf *m, const uint8_t *data,
+                      const PacketMeta &meta) {
+  const auto ip_status = m->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_MASK;
+  const auto l4_status = m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK;
+  if (ip_status == RTE_MBUF_F_RX_IP_CKSUM_BAD ||
+      l4_status == RTE_MBUF_F_RX_L4_CKSUM_BAD)
+    return true;
+  const uint8_t *ip = data + meta.l3_offset;
+  if (ip_status != RTE_MBUF_F_RX_IP_CKSUM_GOOD &&
+      IpChecksum::calculate(ip, meta.l4_offset - meta.l3_offset) != 0)
+    return true;
+  const uint8_t *l4 = data + meta.l4_offset;
+  const uint16_t len = meta.total_len - meta.l4_offset;
+  if (meta.ip_protocol == 1)
+    return IcmpHandler::calculate_checksum(l4, len) != 0;
+  if (l4_status == RTE_MBUF_F_RX_L4_CKSUM_GOOD ||
+      (meta.ip_protocol != 6 && meta.ip_protocol != 17))
+    return false;
+  if (meta.ip_protocol == 17 &&
+      reinterpret_cast<const UdpHeader *>(l4)->checksum == 0)
+    return false;
+  return L4Checksum::calculate(*reinterpret_cast<const IPv4Header *>(ip),
+                               l4, len) != 0;
 }
 
-void request_neigh(IPv4Addr ip) {
+void request_neigh(WorkerCtx &w, IPv4Addr ip) {
   MasterEvent ev{};
   ev.type = EV_NEIGH_MISS;
   ev.ip = ip;
-  post_master_event(ev);
+  post_master_event(w, ev);
 }
 
 /**
@@ -62,8 +80,8 @@ void request_neigh(IPv4Addr ip) {
  *
  * @param fallback 邻居表里没有时使用的 MAC（全 0 表示没有兜底）
  */
-bool resolve_mac(IPv4Addr next_hop, MacAddr &cache, uint32_t &cache_gen,
-                 const MacAddr &fallback, MacAddr &out) {
+bool resolve_mac(WorkerCtx &w, IPv4Addr next_hop, MacAddr &cache,
+                 uint32_t &cache_gen, const MacAddr &fallback, MacAddr &out) {
   uint32_t gen = g_dp.neigh.generation();
   if (cache_gen == gen) {
     out = cache;
@@ -75,7 +93,7 @@ bool resolve_mac(IPv4Addr next_hop, MacAddr &cache, uint32_t &cache_gen,
     return true;
   }
   if (next_hop)
-    request_neigh(next_hop);
+    request_neigh(w, next_hop);
   if (!mac_is_zero(fallback)) {
     out = fallback; // 不缓存：邻居表学到后改用 ARP 结果
     return true;
@@ -84,20 +102,20 @@ bool resolve_mac(IPv4Addr next_hop, MacAddr &cache, uint32_t &cache_gen,
 }
 
 /// RS 的 MAC：配置了静态 MAC 直接用，否则查邻居表（RS 不在直连网段时走网关）
-bool resolve_rs_mac(Session &s, const RsState &rs, MacAddr &out) {
+bool resolve_rs_mac(WorkerCtx &w, Session &s, const RsState &rs, MacAddr &out) {
   if (!mac_is_zero(rs.mac)) {
     out = rs.mac;
     return true;
   }
-  return resolve_mac(g_dp.route.next_hop(rs.ip), s.rs_mac, s.rs_mac_gen,
+  return resolve_mac(w, g_dp.route.next_hop(rs.ip), s.rs_mac, s.rs_mac_gen,
                      MacAddr{}, out);
 }
 
 /// 回程下一跳（客户端或网关）的 MAC；直连客户端可以用首包的源 MAC 兜底
-bool resolve_client_mac(Session &s, MacAddr &out) {
+bool resolve_client_mac(WorkerCtx &w, Session &s, MacAddr &out) {
   IPv4Addr cip = s.client.src_ip;
   bool on_link = g_dp.route.on_link(cip);
-  return resolve_mac(g_dp.route.next_hop(cip), s.cli_mac, s.cli_mac_gen,
+  return resolve_mac(w, g_dp.route.next_hop(cip), s.cli_mac, s.cli_mac_gen,
                      on_link ? s.cli_src_mac : MacAddr{}, out);
 }
 
@@ -190,11 +208,19 @@ Session *create_fullnat(WorkerCtx &w, const Snapshot &snap,
 Session *new_session(WorkerCtx &w, const Snapshot &snap, const Service &svc,
                      const FiveTuple &tuple, const EthernetHeader *eth,
                      Stat &fail) {
-  int pick = svc.sched.pick(tuple, w.idx);
+  auto &limits = g_dp.limits;
+  if (svc.max_connections && !limits.service[svc.idx].acquire(svc.max_connections)) {
+    fail = ST_DROP_SVC_LIMIT;
+    return nullptr;
+  }
+  int pick = svc.sched.admit(tuple, w.idx, w.rs_stats, limits);
+  if (pick < 0)
+    pick = svc.standby.admit(tuple, w.idx, w.rs_stats, limits);
   if (pick < 0) {
-    LOG_RATELIMIT(l4lb::LogLevel::WARN, 1, "No available backend for %s",
-                  svc.name.c_str());
-    fail = ST_DROP_NO_RS;
+    if (svc.max_connections)
+      limits.service[svc.idx].release();
+    fail = svc.sched.empty() && svc.standby.empty() ? ST_DROP_NO_RS
+                                                    : ST_DROP_RS_LIMIT;
     return nullptr;
   }
   const RsState &rs = *svc.rs[pick];
@@ -210,11 +236,23 @@ Session *new_session(WorkerCtx &w, const Snapshot &snap, const Service &svc,
     if (!s)
       fail = ST_DROP_TABLE_FULL;
   }
-  if (!s)
+  if (!s) {
+    if (rs.max_connections)
+      limits.backend[rs.id].release();
+    if (svc.max_connections)
+      limits.service[svc.idx].release();
     return nullptr;
+  }
 
-  s->rs_id = rs.id;
-  s->svc_idx = svc.idx;
+  // From this point SessionTable::remove owns both reservations, including
+  // rollback on neighbor/TTL failure and timer-wheel expiry.
+  if (rs.max_connections)
+    s->flags |= SF_RS_LIMIT;
+  if (svc.max_connections)
+    s->flags |= SF_SVC_LIMIT;
+  w.sessions.account(*s, svc.idx, rs.id);
+  if (rs.backup)
+    w.stats.add(ST_BACKUP_NEW);
   s->state = tcp ? TcpState::NONE : TcpState::UDP;
   memcpy(s->cli_src_mac.data(), eth->src_mac, 6);
   if (snap.mode == ForwardMode::NAT && tcp && cfg.toa)
@@ -228,7 +266,7 @@ Session *new_session(WorkerCtx &w, const Snapshot &snap, const Service &svc,
     ev.type = EV_NEIGH_HINT;
     ev.ip = tuple.src_ip;
     ev.mac = s->cli_src_mac;
-    post_master_event(ev);
+    post_master_event(w, ev);
   }
   return s;
 }
@@ -291,7 +329,7 @@ Result handle_inbound(WorkerCtx &w, const Snapshot &snap, const Service &svc,
   s->bytes_in += rte_pktmbuf_pkt_len(m);
 
   MacAddr rs_mac;
-  if (!resolve_rs_mac(*s, *rs, rs_mac)) {
+  if (!resolve_rs_mac(w, *s, *rs, rs_mac)) {
     if (is_new)
       close_session(w, s);
     return drop(ST_DROP_NO_NEIGH);
@@ -367,7 +405,7 @@ Result handle_return(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m,
   s->bytes_out += rte_pktmbuf_pkt_len(m);
 
   MacAddr cli_mac;
-  if (!resolve_client_mac(*s, cli_mac))
+  if (!resolve_client_mac(w, *s, cli_mac))
     return drop(ST_DROP_NO_NEIGH);
 
   // RS:rport -> LIP:nat_port  =>  VIP:vport -> Client:cport
@@ -413,7 +451,7 @@ Result handle_icmp_error(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m,
     if (!s || !(s->server == key))
       return drop(ST_DROP_NO_SESSION);
     MacAddr mac;
-    if (!resolve_client_mac(*s, mac))
+    if (!resolve_client_mac(w, *s, mac))
       return drop(ST_DROP_NO_NEIGH);
     // 转换成客户端视角：外层 VIP -> Client，内层 Client:cport -> VIP:vport
     if (nat_rewrite_icmp_error(m, meta, info, s->client.dst_ip,
@@ -435,7 +473,7 @@ Result handle_icmp_error(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m,
       return drop(ST_DROP_NO_SESSION);
     const RsState *rs = snap.rs(s->rs_id);
     MacAddr mac;
-    if (!rs || !resolve_rs_mac(*s, *rs, mac))
+    if (!rs || !resolve_rs_mac(w, *s, *rs, mac))
       return drop(ST_DROP_NO_NEIGH);
     if (snap.mode == ForwardMode::DR) {
       // RS 的 lo 上有 VIP，原样转发即可
@@ -492,7 +530,7 @@ Result handle_hc_response(WorkerCtx &w, struct rte_mbuf *m,
   ev.tcp_flags = meta.tcp_flags;
   ev.seq = rte_be_to_cpu_32(tcp->seq_num);
   ev.ack = rte_be_to_cpu_32(tcp->ack_num);
-  post_master_event(ev);
+  post_master_event(w, ev);
   w.stats.add(ST_HC_RESP);
   return consumed();
 }
@@ -529,7 +567,7 @@ Result handle_arp(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m) {
   if (arp->is_request()) {
     if (arp->sender_ip && g_dp.route.on_link(arp->sender_ip)) {
       ev.type = EV_ARP_FOR_US;
-      post_master_event(ev);
+      post_master_event(w, ev);
     }
     ArpHandler::make_reply(eth, arp, g_dp.local_mac);
     clear_tx_offload(m);
@@ -537,7 +575,7 @@ Result handle_arp(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m) {
   }
   if (arp->is_reply()) {
     ev.type = EV_ARP_REPLY;
-    post_master_event(ev);
+    post_master_event(w, ev);
   }
   return consumed();
 }
@@ -570,7 +608,7 @@ Result process_packet(WorkerCtx &w, const Snapshot &snap, struct rte_mbuf *m,
   default:
     return drop(ST_DROP_MALFORMED);
   }
-  if (cksum_bad(m))
+  if (!redirected && cksum_bad(m, data, meta))
     return drop(ST_DROP_CKSUM);
   // 本机发出又被回环收到的帧（例如交换机泛洪）：忽略
   if (Ethernet::mac_equal(meta.src_mac.data(), g_dp.local_mac.data()))

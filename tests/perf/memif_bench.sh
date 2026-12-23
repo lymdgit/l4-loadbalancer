@@ -11,11 +11,15 @@
 #   sudo RATES="0" DURATION=20 tests/perf/memif_bench.sh   # 只测尽力发送
 #
 # 可调参数：
+#   NO_HUGE=1           使用普通内存，无需 root（仅单进程 EAL 模式）
+#   MEMIF_RSIZE=14      memif 每队列描述符数的 log2，默认由驱动决定
+#   PIPELINE_RING_SIZE  每个 worker 的接收队列深度，默认 4096
 #   WORKERS=1           转发核数（pipeline：额外 1 个收包核）
 #   LB_LCORES           l4lb 的 lcore，默认 1 到 1+WORKERS
 #   GEN_LCORES=8-10     发包器的 lcore（main + 发包 + 收包）
 #   RATES               发包速率（pps，0 = 尽力），默认 "500000 1000000 2000000 3000000 0"
 #   DURATION=10         每档秒数
+#   SCHEDULER          服务调度算法，默认 maglev
 #   FLOWS=10000         并发流数（会话数）
 #   SIZE=60             帧长（加 FCS 为 64 字节）
 #   REFLECT=1           1：回射（入站 + 回程，每包 2 次转发）；0：只测入站
@@ -27,6 +31,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORKERS=${WORKERS:-1}
+PIPELINE_RING_SIZE=${PIPELINE_RING_SIZE:-4096}
 LB_LCORES=${LB_LCORES:-1-$((1 + WORKERS))}
 GEN_LCORES=${GEN_LCORES:-8-10}
 RATES=${RATES:-"500000 1000000 2000000 3000000 0"}
@@ -43,7 +48,6 @@ LBPID=
 
 log() { echo "[memif] $*"; }
 die() { echo "[memif] error: $*" >&2; exit 1; }
-
 cleanup() {
   if [ -n "$LBPID" ] && kill -0 "$LBPID" 2>/dev/null; then
     kill -INT "$LBPID"
@@ -53,7 +57,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ "$(id -u)" = 0 ] || die "run as root"
+SCHEDULER=${SCHEDULER:-maglev}
+case "$SCHEDULER" in
+  wrr|rr|maglev|consistent_hash|sh|lc|wlc|p2c|weighted_p2c|random|weighted_random|sed|nq|failover) ;;
+  *) die "invalid SCHEDULER" ;;
+esac
+
+EAL_ARGS=(--no-pci)
+if [ "${NO_HUGE:-0}" = 1 ]; then
+  EAL_ARGS+=(--no-huge --no-shconf --no-telemetry)
+else
+  [ "$(id -u)" = 0 ] || die "run as root or set NO_HUGE=1"
+fi
+MEMIF_ARGS=net_memif0
+if [ -n "${MEMIF_RSIZE:-}" ]; then
+  [[ "$MEMIF_RSIZE" =~ ^[0-9]+$ ]] || die "invalid MEMIF_RSIZE"
+  MEMIF_ARGS+=",rsize=$MEMIF_RSIZE"
+fi
 [ -x "$ROOT/build/l4lb" ] || die "build l4lb first: ./build.sh"
 # 其他 DPDK 进程（例如正在给物理网卡跑的 l4lb -l 1-3）会和这里的 lcore 抢同一个 CPU，
 # 两边都轮询 100%，结果只剩一半左右且丢包严重，memif PMD 还可能在断连时段错误
@@ -84,6 +104,7 @@ cat > "$WORK/lb.conf" <<EOF
 [global]
 mode = nat
 dataplane = pipeline
+pipeline_ring_size = $PIPELINE_RING_SIZE
 log_dir = $WORK/log
 log_stderr = off
 stats_interval = 3600
@@ -100,14 +121,14 @@ socket = $CTL
 vip = 10.0.0.1
 port = 9
 proto = udp
-scheduler = maglev
+scheduler = $SCHEDULER
 server1 = 10.0.0.11:9:1:02:00:00:00:00:11
 server2 = 10.0.0.12:9:1:02:00:00:00:00:12
 EOF
 
 log "starting l4lb on lcores $LB_LCORES ($WORKERS worker(s))"
-"$ROOT/build/l4lb" -l "$LB_LCORES" --file-prefix l4lb-memif -m 1024 --no-pci \
-  --vdev="net_memif0,role=server,socket=$SOCK,mac=02:00:00:00:00:01" \
+"$ROOT/build/l4lb" -l "$LB_LCORES" --file-prefix l4lb-memif -m 1024 "${EAL_ARGS[@]}" \
+  --vdev="$MEMIF_ARGS,role=server,socket=$SOCK,mac=02:00:00:00:00:01" \
   -- --lb-config "$WORK/lb.conf" > "$WORK/lb.out" 2>&1 &
 LBPID=$!
 for _ in $(seq 1 60); do
@@ -122,7 +143,8 @@ mkdir -p "$OUT"
 {
   echo "date: $(date -Is)  commit: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)$(git -C "$ROOT" diff --quiet 2>/dev/null || echo +dirty)"
   echo "cpu: $(LC_ALL=C lscpu | awk -F: '/^Model name/ {print $2; exit}' | xargs), $(nproc) vCPU"
-  echo "l4lb: pipeline, $WORKERS worker(s), lcores $LB_LCORES; gen lcores $GEN_LCORES"
+  echo "l4lb: pipeline, scheduler=$SCHEDULER, $WORKERS worker(s), ring $PIPELINE_RING_SIZE, lcores $LB_LCORES; gen lcores $GEN_LCORES"
+  echo "device: $MEMIF_ARGS, EAL ${EAL_ARGS[*]}"
   echo "traffic: UDP ${SIZE}B+FCS, $FLOWS flows, reflect=$REFLECT, ${DURATION}s per rate"
   echo "columns: gen_tx = client pkts sent/s, gen_back = client pkts that made the full round trip/s,"
   echo "         fwd_* = l4lb forwarded pkts/s, busy = share of time spent on packets,"
@@ -141,10 +163,12 @@ GENARGS=(--flows "$FLOWS" --size "$SIZE" --duration "$DURATION" --rxq "$LB_TXQ" 
 
 for r in $RATES; do
   "${CTLCMD[@]}" counters > "$WORK/before.txt"
-  "$GEN" -l "$GEN_LCORES" --file-prefix l4lb-memif-gen -m 512 --no-pci \
-    --vdev="net_memif0,role=client,socket=$SOCK,mac=02:00:00:00:00:99" -- "${GENARGS[@]}" --rate "$r" \
+  "$GEN" -l "$GEN_LCORES" --file-prefix l4lb-memif-gen -m 512 "${EAL_ARGS[@]}" \
+    --vdev="$MEMIF_ARGS,role=client,socket=$SOCK,mac=02:00:00:00:00:99" -- "${GENARGS[@]}" --rate "$r" \
     > "$WORK/gen.out" 2>&1 || { cat "$WORK/gen.out"; die "memif_gen failed"; }
-  "${CTLCMD[@]}" delta "$WORK/before.txt" > "$OUT/delta_$r.txt"
+  cp "$WORK/before.txt" "$OUT/before_$r.txt"
+  "${CTLCMD[@]}" counters > "$OUT/after_$r.txt"
+  "${CTLCMD[@]}" delta "$OUT/before_$r.txt" "$OUT/after_$r.txt" > "$OUT/delta_$r.txt"
   gen_tx=$(sed -n 's/.*tx_pps=\([0-9]*\).*/\1/p' "$WORK/gen.out")
   gen_back=$(sed -n 's/.*client_pps=\([0-9]*\).*/\1/p' "$WORK/gen.out")
   cp "$WORK/gen.out" "$OUT/gen_$r.txt"
